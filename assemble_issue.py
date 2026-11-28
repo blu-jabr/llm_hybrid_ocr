@@ -367,13 +367,15 @@ def is_ornament_or_divider(asset: dict) -> bool:
     return False
 
 
-def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path) -> None:
+def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir: Path) -> None:
     if Image is None:
         return
     pages_dir = work_dir / "pages"
     for p in pages:
-        if p["page_type"] in {"front_cover", "advertisement"}:
+        if p["page_type"] == "front_cover":
             continue
+        is_ad = p["page_type"] == "advertisement"
+        target_dir = ad_illus_dir if is_ad else illus_dir
         img_path = pages_dir / p["source_file"]
         if not img_path.exists():
             continue
@@ -381,6 +383,11 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path) -> None:
         valid_assets = list()
         for a in p["visual_assets"]:
             if is_ornament_or_divider(a):
+                continue
+            if is_ad:
+                # On a pure advertisement page every visual asset is ad artwork; keep it all.
+                a["is_ad_asset"] = True
+                valid_assets.append(a)
                 continue
             if any(bbox_overlap_ratio(a["bbox_1000"], ab) > 0.35 for ab in ad_boxes):
                 a["is_ad_asset"] = True
@@ -400,7 +407,7 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path) -> None:
                     continue
                 crop = im.crop((left, top, right, bottom))
                 fname = f"p{p['page_num']:04d}-fig{asset['asset_index']}.png"
-                crop.save(illus_dir / fname)
+                crop.save(target_dir / fname)
                 asset["cropped_image"] = f"illustrations/{fname}"
 
     # Stitch two-page facing spreads (even page 2N + odd page 2N+1 where both are illustration-only pages)
@@ -410,6 +417,8 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path) -> None:
             continue
         left_p = page_by_num[pno]
         right_p = page_by_num[pno + 1]
+        if left_p["page_type"] == "advertisement" or right_p["page_type"] == "advertisement":
+            continue  # two-page advertisements are stitched separately (see block below)
         left_has_body = any(el["role"] == "body" for el in left_p["elements"])
         right_has_body = any(el["role"] == "body" for el in right_p["elements"])
         if left_has_body or right_has_body:
@@ -440,6 +449,43 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path) -> None:
                     la["cropped_image"] = f"illustrations/{spread_name}"
                     la["description"] = f"{la['description']} / {ra['description']}".strip(" /")
                     ra["cropped_image"] = None
+
+    # Stitch two-page advertisements: facing pair 2N + 2N+1 where BOTH pages are
+    # page_type == "advertisement" -> combine the full page scans into one image so the
+    # ad renders as a single spread rather than two separate half-page crops.
+    for pno in sorted(page_by_num):
+        if pno % 2 != 0 or (pno + 1) not in page_by_num:
+            continue
+        left_p = page_by_num[pno]
+        right_p = page_by_num[pno + 1]
+        if left_p["page_type"] != "advertisement" or right_p["page_type"] != "advertisement":
+            continue
+        left_imgs = [a for a in left_p["visual_assets"] if a.get("cropped_image")]
+        right_imgs = [a for a in right_p["visual_assets"] if a.get("cropped_image")]
+        if not left_imgs and not right_imgs:
+            continue
+        l_src = pages_dir / left_p["source_file"]
+        r_src = pages_dir / right_p["source_file"]
+        if not (l_src.exists() and r_src.exists()):
+            continue
+        spread_name = f"p{pno:04d}-{pno + 1:04d}-spread.png"
+        with Image.open(l_src) as lim, Image.open(r_src) as rim:
+            target_h = max(lim.height, rim.height)
+            if lim.height != target_h:
+                lim = lim.resize((int(lim.width * target_h / lim.height), target_h))
+            if rim.height != target_h:
+                rim = rim.resize((int(rim.width * target_h / rim.height), target_h))
+            spread = Image.new("RGB", (lim.width + rim.width, target_h))
+            spread.paste(lim.convert("RGB"), (0, 0))
+            spread.paste(rim.convert("RGB"), (lim.width, 0))
+            spread.save(ad_illus_dir / spread_name)
+        for a in left_imgs + right_imgs:
+            (ad_illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
+            a["cropped_image"] = None
+        anchor = left_p["visual_assets"][0] if left_p["visual_assets"] else (right_p["visual_assets"][0] if right_p["visual_assets"] else None)
+        if anchor is not None:
+            anchor["cropped_image"] = f"illustrations/{spread_name}"
+            anchor["is_ad_asset"] = True
 
 
 def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_prefix: str) -> str:
@@ -630,10 +676,10 @@ def main():
         shutil.rmtree(issue_dir)
     issue_dir.mkdir(parents=True)
 
-    subdirs = [
-        "advertisements", "illustrations", "novelettes", "readers_Departments",
-        "science_Fact", "serial", "short_Stories", "state_of_the_Art",
-    ]
+    # Flat layout: only advertisements/ (self-contained sub-bundle) and illustrations/
+    # live as subdirectories. All article/department .md files sit at the issue root
+    # alongside contents.md so relative links resolve consistently across Markdown readers.
+    subdirs = ["advertisements", "illustrations"]
     for sd in subdirs:
         (issue_dir / sd).mkdir(exist_ok=True)
 
@@ -642,7 +688,8 @@ def main():
     if cover_src.exists():
         shutil.copy2(cover_src, cover_dst)
 
-    crop_assets(pages, work_dir, issue_dir / "illustrations")
+    (issue_dir / "advertisements" / "illustrations").mkdir(parents=True, exist_ok=True)
+    crop_assets(pages, work_dir, issue_dir / "illustrations", issue_dir / "advertisements" / "illustrations")
 
     for np in pages:
         for el in np["elements"]:
@@ -686,9 +733,8 @@ def main():
     standalone_extras = list()
 
     for idx, ent in enumerate(sorted_entries):
-        sec_dir = ent["section_dir"]
         fname = f"{ent['start_page']:03d}-{slugify(ent['title'])}.md"
-        rel_link = f"{sec_dir}/{fname}"
+        rel_link = fname  # flat: article .md files live at issue root next to contents.md
         collected_els = list()
         collected_assets = list()
         trailing_quotes = list()
@@ -724,14 +770,14 @@ def main():
                     collected_assets.extend(tpg["visual_assets"])
 
         quote_md = format_quote_box(trailing_quotes)
-        body_multi = stitch_and_render_elements(collected_els, collected_assets, img_prefix="../")
+        body_multi = stitch_and_render_elements(collected_els, collected_assets, img_prefix="")
         if quote_md:
             body_multi = f"{body_multi}\n\n{quote_md}"
         header_line = f"# {ent['title']}" + (f" — *{ent['author']}*" if ent["author"] else "")
         item_md = (
-            f"[← Back to Contents](../contents.md)\n\n{header_line}\n\n"
+            f"[← Back to Contents](contents.md)\n\n{header_line}\n\n"
             f"*Section: {ent['section']} | Pages {ent['start_page']}–{ent['end_page']}*\n\n---\n\n"
-            f"{body_multi}\n\n---\n\n[← Back to Contents](../contents.md)\n"
+            f"{body_multi}\n\n---\n\n[← Back to Contents](contents.md)\n"
         )
         (issue_dir / rel_link).write_text(item_md, encoding="utf-8")
 
@@ -746,9 +792,9 @@ def main():
         })
 
     for pno, ex_title, ex_els in standalone_extras:
-        ex_rel = f"readers_Departments/{pno:03d}-{slugify(ex_title)}.md"
-        ex_body_multi = stitch_and_render_elements(ex_els, list(), img_prefix="../")
-        (issue_dir / ex_rel).write_text(f"[← Back to Contents](../contents.md)\n\n{ex_body_multi}\n\n---\n\n[← Back to Contents](../contents.md)\n", encoding="utf-8")
+        ex_rel = f"{pno:03d}-{slugify(ex_title)}.md"  # flat: at issue root
+        ex_body_multi = stitch_and_render_elements(ex_els, list(), img_prefix="")
+        (issue_dir / ex_rel).write_text(f"[← Back to Contents](contents.md)\n\n{ex_body_multi}\n\n---\n\n[← Back to Contents](contents.md)\n", encoding="utf-8")
         ex_body_single = stitch_and_render_elements(ex_els, list(), img_prefix=f"{slug}/")
         single_heading = f"## {ex_title}"
         rendered_items.append({
@@ -757,16 +803,32 @@ def main():
             "anchor": gfm_heading_id(single_heading), "body_single": ex_body_single,
         })
 
-    ad_links = list()
+    ad_entries = list()
     for p in pages:
         ad_els = [el for el in p["elements"] if el["content_md"].strip() and (p["page_type"] == "advertisement" or el["role"] == "advertisement")]
         if not ad_els:
             continue
-        clean_label = re.sub(r"[*#_]", "", ad_els.pop(0)["content_md"]).splitlines().pop(0)[:60].strip()
-        ad_rel = f"advertisements/ad-p{p['page_num']:03d}-{slugify(clean_label)}.md"
-        ad_links.append((p["page_num"], clean_label, ad_rel))
-        ad_body = "\n\n".join(el["content_md"] for el in p["elements"] if el["content_md"].strip() and (p["page_type"] == "advertisement" or el["role"] == "advertisement"))
-        (issue_dir / ad_rel).write_text(f"[← Back to Contents](../contents.md)\n\n# Advertisement (Page {p['page_num']})\n\n{ad_body}\n\n[← Back to Contents](../contents.md)\n", encoding="utf-8")
+        clean_label = re.sub(r"[*#_]", "", ad_els[0]["content_md"]).splitlines()[0][:60].strip()
+        ad_rel = f"ad-p{p['page_num']:03d}-{slugify(clean_label)}.md"
+        ad_entries.append((p["page_num"], clean_label, ad_rel))
+        ad_body = "\n\n".join(el["content_md"] for el in ad_els)
+        ad_imgs = [a for a in p["visual_assets"] if a.get("cropped_image") and a.get("is_ad_asset")]
+        img_lines = list()
+        for a in ad_imgs:
+            desc = a.get("description") or f"Advertisement page {p['page_num']}"
+            img_lines.append(f"![{desc}]({a['cropped_image']})")
+        img_md = "\n\n".join(img_lines)
+        ad_md = f"[← Back to Advertisement Index](contents.md)\n\n# Advertisement (Page {p['page_num']})\n\n{ad_body}"
+        if img_md:
+            ad_md += f"\n\n---\n\n{img_md}"
+        ad_md += f"\n\n---\n\n[← Back to Advertisement Index](contents.md)\n"
+        (issue_dir / "advertisements" / ad_rel).write_text(ad_md, encoding="utf-8")
+
+    # Self-contained advertisement sub-index, linked once from the top-level contents.md.
+    ad_index_lines = ["# Advertisement Index\n", "| Page | Advertiser / Headline |", "| ---: | :--- |"]
+    ad_index_lines += [f"| {pno} | [{lbl}]({rel}) |" for pno, lbl, rel in ad_entries]
+    ad_index_lines += ["\n---\n", "[← Back to Issue Contents](../contents.md)\n"]
+    (issue_dir / "advertisements" / "contents.md").write_text("\n".join(ad_index_lines) + "\n", encoding="utf-8")
 
     contents_lines = [f"# {issue_title}\n"] + ([f"![{issue_title} Cover](cover.png)\n"] if cover_dst.exists() else list()) + [
         " | ".join(h.replace("\n", " ") for h in header_notes) + "\n",
@@ -775,8 +837,8 @@ def main():
 
     if masthead_box:
         contents_lines += ["\n## Masthead & Staff\n", "| Staff & Publishing Details |", "| :--- |"] + [f"| {ln.strip()} |" for blk in masthead_box for ln in blk.splitlines() if ln.strip()]
-    if ad_links:
-        contents_lines += ["\n## Advertisements\n", "| Page | Advertiser / Headline |", "| ---: | :--- |"] + [f"| {pno} | [{lbl}]({rel}) |" for pno, lbl, rel in ad_links]
+    if ad_entries:
+        contents_lines += ["\n## Advertisements\n", f"[Advertisement Index ( {len(ad_entries)} ads )](advertisements/contents.md)\n"]
     if footer_notes:
         contents_lines += ["\n---\n"] + [f"{fn}\n" for fn in footer_notes]
     (issue_dir / "contents.md").write_text("\n".join(contents_lines) + "\n", encoding="utf-8")
