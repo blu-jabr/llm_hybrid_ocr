@@ -410,8 +410,29 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
                 crop.save(target_dir / fname)
                 asset["cropped_image"] = f"illustrations/{fname}"
 
-    # Stitch two-page facing spreads (even page 2N + odd page 2N+1 where both are illustration-only pages)
+    # Stitch two-page facing spreads: even page 2N + odd page 2N+1.
+    # A spread is detected when BOTH pages carry a dominant (>= 50% page area) non-ornament
+    # illustration AND body-text presence MATCHES on the two pages: either both pages carry
+    # story text over the art (e.g. the Cycles opening spread, pages 64-65) or neither does
+    # (illustration-only spreads, e.g. pages 14-15, 58-59). The mixed case -- a full-page
+    # illustration facing a text page with a SEPARATE inset illustration (e.g. pages 130-131) --
+    # is left un-stitched so the two unrelated visuals are not merged into one image.
+    # Per the project decision, stitch the FULL page scans (pages/page-XXXX.png) rather than
+    # cropped VLM bboxes (which vertically distort), then replace the per-page crops with the
+    # single spread image so it renders once in the article flow.
     page_by_num = {p["page_num"]: p for p in pages}
+
+    def _area(bbox):
+        if len(bbox) != 4:
+            return 0
+        ymin, xmin, ymax, xmax = bbox
+        return max(0, ymax - ymin) * max(0, xmax - xmin)
+
+    def _dominant(p):
+        cands = [a for a in p["visual_assets"] if not is_ornament_or_divider(a) and a.get("cropped_image")]
+        return max(cands, key=lambda a: _area(a["bbox_1000"])) if cands else None
+
+    SPREAD_MIN_AREA = 500_000  # 50% of the 1000x1000 normalized page
     for pno in sorted(page_by_num):
         if pno % 2 != 0 or (pno + 1) not in page_by_num:
             continue
@@ -419,36 +440,36 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
         right_p = page_by_num[pno + 1]
         if left_p["page_type"] == "advertisement" or right_p["page_type"] == "advertisement":
             continue  # two-page advertisements are stitched separately (see block below)
+        la, ra = _dominant(left_p), _dominant(right_p)
+        if la is None or ra is None:
+            continue
+        if _area(la["bbox_1000"]) < SPREAD_MIN_AREA or _area(ra["bbox_1000"]) < SPREAD_MIN_AREA:
+            continue
         left_has_body = any(el["role"] == "body" for el in left_p["elements"])
         right_has_body = any(el["role"] == "body" for el in right_p["elements"])
-        if left_has_body or right_has_body:
+        if left_has_body != right_has_body:
+            continue  # mixed: full-page illustration facing a separate text page; not a spread
+        l_src = pages_dir / left_p["source_file"]
+        r_src = pages_dir / right_p["source_file"]
+        if not (l_src.exists() and r_src.exists()):
             continue
-        left_imgs = [a for a in left_p["visual_assets"] if a.get("cropped_image")]
-        right_imgs = [a for a in right_p["visual_assets"] if a.get("cropped_image")]
-        if len(left_imgs) == 1 and len(right_imgs) == 1:
-            la = left_imgs.pop(0)
-            ra = right_imgs.pop(0)
-            l_src = pages_dir / left_p["source_file"]
-            r_src = pages_dir / right_p["source_file"]
-            lpath = illus_dir.parent / la["cropped_image"]
-            rpath = illus_dir.parent / ra["cropped_image"]
-            if l_src.exists() and r_src.exists():
-                with Image.open(l_src) as lim, Image.open(r_src) as rim:
-                    target_h = max(lim.height, rim.height)
-                    if lim.height != target_h:
-                        lim = lim.resize((int(lim.width * target_h / lim.height), target_h))
-                    if rim.height != target_h:
-                        rim = rim.resize((int(rim.width * target_h / rim.height), target_h))
-                    spread = Image.new("RGB", (lim.width + rim.width, target_h))
-                    spread.paste(lim.convert("RGB"), (0, 0))
-                    spread.paste(rim.convert("RGB"), (lim.width, 0))
-                    spread_name = f"p{pno:04d}-{pno + 1:04d}-spread.png"
-                    spread.save(illus_dir / spread_name)
-                    lpath.unlink(missing_ok=True)
-                    rpath.unlink(missing_ok=True)
-                    la["cropped_image"] = f"illustrations/{spread_name}"
-                    la["description"] = f"{la['description']} / {ra['description']}".strip(" /")
-                    ra["cropped_image"] = None
+        spread_name = f"p{pno:04d}-{pno + 1:04d}-spread.png"
+        with Image.open(l_src) as lim, Image.open(r_src) as rim:
+            target_h = max(lim.height, rim.height)
+            if lim.height != target_h:
+                lim = lim.resize((int(lim.width * target_h / lim.height), target_h))
+            if rim.height != target_h:
+                rim = rim.resize((int(rim.width * target_h / rim.height), target_h))
+            spread = Image.new("RGB", (lim.width + rim.width, target_h))
+            spread.paste(lim.convert("RGB"), (0, 0))
+            spread.paste(rim.convert("RGB"), (lim.width, 0))
+            spread.save(illus_dir / spread_name)
+        # Replace the two per-page dominant crops with the single full-page spread image.
+        (illus_dir.parent / la["cropped_image"]).unlink(missing_ok=True)
+        (illus_dir.parent / ra["cropped_image"]).unlink(missing_ok=True)
+        la["cropped_image"] = f"illustrations/{spread_name}"
+        la["description"] = f"{la.get('description', '')} / {ra.get('description', '')}".strip(" /")
+        ra["cropped_image"] = None
 
     # Stitch two-page advertisements: facing pair 2N + 2N+1 where BOTH pages are
     # page_type == "advertisement" -> combine the full page scans into one image so the
