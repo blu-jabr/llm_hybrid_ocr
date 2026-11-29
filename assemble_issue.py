@@ -412,11 +412,13 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
 
     # Stitch two-page facing spreads: even page 2N + odd page 2N+1.
     # A spread is detected when BOTH pages carry a dominant (>= 50% page area) non-ornament
-    # illustration AND body-text presence MATCHES on the two pages: either both pages carry
-    # story text over the art (e.g. the Cycles opening spread, pages 64-65) or neither does
-    # (illustration-only spreads, e.g. pages 14-15, 58-59). The mixed case -- a full-page
-    # illustration facing a text page with a SEPARATE inset illustration (e.g. pages 130-131) --
-    # is left un-stitched so the two unrelated visuals are not merged into one image.
+    # illustration. This covers all three real patterns in the issue: illustration-only spreads
+    # with no body text on either page (e.g. pages 14-15, 58-59, 98-99, 134-135), text-bearing
+    # opening spreads with story text over the art on both pages (e.g. the Cycles opening,
+    # pages 64-65), and mid-story spreads where one page is a full-page illustration and the
+    # facing page carries story text over the other half of the SAME artwork (e.g. pages
+    # 130-131). Body-text presence is deliberately NOT a gate: a two-page illustration is one
+    # artwork whether or not story text is overlaid on one or both halves.
     # Per the project decision, stitch the FULL page scans (pages/page-XXXX.png) rather than
     # cropped VLM bboxes (which vertically distort), then replace the per-page crops with the
     # single spread image so it renders once in the article flow.
@@ -445,10 +447,6 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
             continue
         if _area(la["bbox_1000"]) < SPREAD_MIN_AREA or _area(ra["bbox_1000"]) < SPREAD_MIN_AREA:
             continue
-        left_has_body = any(el["role"] == "body" for el in left_p["elements"])
-        right_has_body = any(el["role"] == "body" for el in right_p["elements"])
-        if left_has_body != right_has_body:
-            continue  # mixed: full-page illustration facing a separate text page; not a spread
         l_src = pages_dir / left_p["source_file"]
         r_src = pages_dir / right_p["source_file"]
         if not (l_src.exists() and r_src.exists()):
