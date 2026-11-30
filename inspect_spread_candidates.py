@@ -1,83 +1,127 @@
 #!/usr/bin/env python3
-"""Read-only diagnostic: scan a magazine work_dir's raw_text/ for two-page-spread candidates.
+"""Read-only diagnostic: classify every facing pair in a magazine work_dir.
 
-For every facing pair (even page 2N + odd page 2N+1) it prints:
-  - each page's page_type
-  - whether role=body text is present on each page (the gate change #3 removes)
-  - the dominant (largest-area) non-ornament illustration bbox_1000 and its area as a
-    fraction of the 1000x1000 page (the signal a spread detector can key on)
+Extends the original spread-candidate scan with the layout signals needed to
+generalize illustration handling across issues WITHOUT per-issue manual page
+inspection. All signals are derived from the VLM page JSON (element roles +
+bbox_1000 + visual_assets); no image pixels are read.
 
-Run it against the real issue, then paste the lines for the Cycles opening pages so the
-#3 detection predicate can be tuned to the actual VLM bboxes instead of guessed.
+Signals per page:
+  dom_area   - largest non-ornament illustration area as a fraction of the page.
+               Both facing pages >= --min-area (default 0.50) => STITCH_BOTH_DOM.
+               Body text presence is deliberately NOT a gate, so text-over-art
+               spreads (Cycles 64-65) and full-page-art + continuation-text
+               spreads (Painkillers 130-131) collapse to the same rule.
+  pure_art   - dom_area >= 0.60 AND no title/byline/body elements. The art half
+               of an illustrated story opener (a near-full-page illustration with
+               only a caption / artist attribution).
+  opener     - page_type in {story, mixed} AND has a title AND a byline. The text
+               half of an illustrated story opener.
+  strip      - a narrow (width < 400/1000) illustration on an opener page, i.e. a
+               bleed/continuation of the facing artwork onto the opener's margin.
+
+Routing (first match wins):
+  TWO_PAGE_AD       both pages advertisement            (handled by ad-stitch block)
+  STITCH_BOTH_DOM   both facing pages dom_area >= min   (Cycles, Painkillers, pure spreads)
+  STITCH_OPENER     one pure_art page + one opener page (072+073, 150+151)
+  skip              default per-page cropping
 
 Usage:  python inspect_spread_candidates.py <work_dir> [--min-area 0.50]
 """
 import argparse
 import json
-import re
 from pathlib import Path
+
+PURE_ART_ROLES = {"title", "byline", "body"}
+OPENER_TYPES = {"story", "mixed"}
+ART_PAGE_MIN_AREA = 0.60
 
 
 def is_ornament(asset: dict) -> bool:
     desc = (asset.get("description") or "").lower()
     atype = (asset.get("type") or "").lower()
-    if any(k in desc or k in atype for k in ("border", "divider", "ornament", "separator", "line separating", "bullet point", "horizontal rule")):
+    if any(k in desc or k in atype for k in (
+            "border", "divider", "ornament", "separator", "line separating",
+            "bullet point", "horizontal rule")):
         return True
-    bbox = asset.get("bbox_1000") or []
-    if len(bbox) == 4:
-        h, w = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    b = asset.get("bbox_1000") or []
+    if len(b) == 4:
+        h, w = b[2] - b[0], b[3] - b[1]
         if h < 55 or w < 55:
             return True
     return False
 
 
-def bbox_area_frac(bbox):
-    if not bbox or len(bbox) != 4:
+def bbox_area_frac(b) -> float:
+    if not b or len(b) != 4:
         return 0.0
-    ymin, xmin, ymax, xmax = bbox
-    return max(0, ymax - ymin) * max(0, xmax - xmin) / 1_000_000.0
+    return max(0, b[2] - b[0]) * max(0, b[3] - b[1]) / 1_000_000.0
+
+
+def classify_page(out: dict) -> dict:
+    els = out.get("elements") or []
+    assets = [a for a in (out.get("visual_assets") or []) if not is_ornament(a)]
+    dom = max(assets, key=lambda a: bbox_area_frac(a.get("bbox_1000") or [])) if assets else None
+    dom_area = bbox_area_frac(dom.get("bbox_1000") if dom else None)
+    roles = {e.get("role") for e in els}
+    has_title, has_byline, has_body = "title" in roles, "byline" in roles, "body" in roles
+    ptype = out.get("page_type") or "unknown"
+    pure_art = dom_area >= ART_PAGE_MIN_AREA and not (has_title or has_byline or has_body)
+    opener = ptype in OPENER_TYPES and has_title and has_byline
+    strip = None
+    if opener:
+        for a in assets:
+            b = a.get("bbox_1000") or []
+            if len(b) == 4 and (b[3] - b[1]) < 400:
+                strip = a
+                break
+    return {
+        "page_type": ptype, "dom_area": dom_area, "has_body": has_body,
+        "has_title": has_title, "has_byline": has_byline,
+        "pure_art": pure_art, "opener": opener, "strip": strip,
+    }
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("work_dir")
-    ap.add_argument("--min-area", type=float, default=0.50, help="dominant-illustration area fraction threshold (default 0.50)")
+    ap.add_argument("--min-area", type=float, default=0.50,
+                    help="both-dominant area fraction threshold (default 0.50)")
     args = ap.parse_args()
-
-    raw_dir = Path(args.work_dir).resolve() / "raw_text"
+    raw = Path(args.work_dir).resolve() / "raw_text"
     pages = {}
-    for rf in sorted(raw_dir.glob("page-*.json")):
-        raw = json.loads(rf.read_text(encoding="utf-8"))
-        out = raw.get("raw_llm_output", {})
-        pno = int(raw["page_num"])
-        els = out.get("elements") or []
-        assets = out.get("visual_assets") or []
-        has_body = any((e.get("role") == "body") for e in els)
-        non_orn = [a for a in assets if not is_ornament(a)]
-        dom = max(non_orn, key=lambda a: bbox_area_frac(a.get("bbox_1000") or [])) if non_orn else None
-        pages[pno] = {
-            "page_type": out.get("page_type") or "unknown",
-            "has_body": has_body,
-            "n_assets": len(non_orn),
-            "dom_bbox": dom.get("bbox_1000") if dom else None,
-            "dom_area": bbox_area_frac(dom.get("bbox_1000") if dom else None),
-            "dom_desc": (dom.get("description") or "")[:50] if dom else "",
-        }
+    for rf in sorted(raw.glob("page-*.json")):
+        d = json.loads(rf.read_text(encoding="utf-8"))
+        out = d.get("raw_llm_output", d)
+        pages[int(d["page_num"])] = classify_page(out)
 
-    print(f"{'pair':<11}{'L type':<16}{'R type':<16}{'L body':<7}{'R body':<7}{'L dom area':<11}{'R dom area':<11} verdict")
-    print("-" * 95)
+    hdr = (f"{'pair':<9}{'Ltype':<14}{'Rtype':<14}{'Ldom':>5}{'Rdom':>5}"
+           f"{'Lart':>5}{'Rart':>5}{'Lopn':>5}{'Ropn':>5}"
+           f"{'Lstrip':>7}{'Rstrip':>7}  verdict")
+    print(hdr)
+    print("-" * len(hdr))
+    n = {"STITCH_BOTH_DOM": 0, "STITCH_OPENER": 0, "TWO_PAGE_AD": 0, "skip": 0}
     for pno in sorted(pages):
         if pno % 2 != 0 or (pno + 1) not in pages:
             continue
         l, r = pages[pno], pages[pno + 1]
-        would = (not {"advertisement"} & {l["page_type"], r["page_type"]}) and l["dom_area"] >= args.min_area and r["dom_area"] >= args.min_area
-        flag = "STITCH" if would else "skip"
-        if "advertisement" in {l["page_type"], r["page_type"]}:
-            flag = "(two-page ad - handled by #2)"
-        print(f"{pno:03d}+{pno+1:03d}    {l['page_type']:<16}{r['page_type']:<16}{str(l['has_body']):<7}{str(r['has_body']):<7}{l['dom_area']:<11.2f}{r['dom_area']:<11.2f} {flag}")
-        if would:
-            print(f"        L bbox={l['dom_bbox']} desc={l['dom_desc']!r}")
-            print(f"        R bbox={r['dom_bbox']} desc={r['dom_desc']!r}")
+        ad = "advertisement" in {l["page_type"], r["page_type"]}
+        if ad:
+            v = "TWO_PAGE_AD"
+        elif l["dom_area"] >= args.min_area and r["dom_area"] >= args.min_area:
+            v = "STITCH_BOTH_DOM"
+        elif (l["pure_art"] and r["opener"]) or (r["pure_art"] and l["opener"]):
+            v = "STITCH_OPENER"
+        else:
+            v = "skip"
+        n[v] += 1
+        y = lambda x: "Y" if x else "."  # noqa: E731
+        print(f"{pno:03d}+{pno+1:03d} {l['page_type']:<14}{r['page_type']:<14}"
+              f"{l['dom_area']:>5.2f}{r['dom_area']:>5.2f}"
+              f"{y(l['pure_art']):>5}{y(r['pure_art']):>5}"
+              f"{y(l['opener']):>5}{y(r['opener']):>5}"
+              f"{y(bool(l['strip'])):>7}{y(bool(r['strip'])):>7}  {v}")
+    print(f"\nsummary: " + "  ".join(f"{k}={v}" for k, v in n.items()))
 
 
 if __name__ == "__main__":

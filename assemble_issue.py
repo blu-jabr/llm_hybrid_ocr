@@ -435,6 +435,7 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
         return max(cands, key=lambda a: _area(a["bbox_1000"])) if cands else None
 
     SPREAD_MIN_AREA = 500_000  # 50% of the 1000x1000 normalized page
+    stitched_pairs = set()  # facing pairs already turned into a spread; skipped by later blocks
     for pno in sorted(page_by_num):
         if pno % 2 != 0 or (pno + 1) not in page_by_num:
             continue
@@ -468,6 +469,89 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
         la["cropped_image"] = f"illustrations/{spread_name}"
         la["description"] = f"{la.get('description', '')} / {ra.get('description', '')}".strip(" /")
         ra["cropped_image"] = None
+        stitched_pairs.add(pno)
+
+    # Illustrated story-opener spread: one facing page is a near-full-page illustration
+    # (dominant non-ornament asset >= 60% of the normalized page, and the page has NO
+    # title/byline/body elements -- only the artwork plus a caption/artist attribution)
+    # and the facing page is a story opener (page_type story/mixed carrying a title and a
+    # byline). Stitch the full page scans so the illustration faces the story it opens.
+    # This catches the two patterns the both-dominant rule above misses, because the
+    # opener page's own illustration (or art-continuation strip) is small: p0072 (full-page
+    # art) facing p0073 (the "A Touch Beyond" opener), and p0150 (Tom Kidd art) facing
+    # p0151 (the "The Singing of the Vestry" opener, with a narrow art-continuation strip
+    # bleeding onto its left margin). The TOC counts the art page as the story's start
+    # page, so the spread lands in the correct article without entry-loop changes.
+    ART_PAGE_MIN_AREA = 600_000  # 60% of the 1000x1000 normalized page
+    PURE_ART_ROLES = {"title", "byline", "body"}
+    OPENER_TYPES = {"story", "mixed"}
+
+    def _dominant_asset(p):
+        cands = [a for a in p["visual_assets"] if not is_ornament_or_divider(a)]
+        return max(cands, key=lambda a: _area(a["bbox_1000"])) if cands else None
+
+    def _is_pure_art_page(p):
+        dom = _dominant_asset(p)
+        if dom is None or _area(dom["bbox_1000"]) < ART_PAGE_MIN_AREA:
+            return False
+        return not any(el["role"] in PURE_ART_ROLES for el in p["elements"])
+
+    def _is_story_opener(p):
+        if p["page_type"] not in OPENER_TYPES:
+            return False
+        roles = {el["role"] for el in p["elements"]}
+        return "title" in roles and "byline" in roles
+
+    for pno in sorted(page_by_num):
+        if pno % 2 != 0 or (pno + 1) not in page_by_num or pno in stitched_pairs:
+            continue
+        left_p = page_by_num[pno]
+        right_p = page_by_num[pno + 1]
+        if left_p["page_type"] == "advertisement" or right_p["page_type"] == "advertisement":
+            continue
+        if _is_pure_art_page(left_p) and _is_story_opener(right_p):
+            art_p, opener_p = left_p, right_p
+        elif _is_pure_art_page(right_p) and _is_story_opener(left_p):
+            art_p, opener_p = right_p, left_p
+        else:
+            continue
+        l_src = pages_dir / left_p["source_file"]
+        r_src = pages_dir / right_p["source_file"]
+        if not (l_src.exists() and r_src.exists()):
+            continue
+        spread_name = f"p{pno:04d}-{pno + 1:04d}-spread.png"
+        with Image.open(l_src) as lim, Image.open(r_src) as rim:
+            target_h = max(lim.height, rim.height)
+            if lim.height != target_h:
+                lim = lim.resize((int(lim.width * target_h / lim.height), target_h))
+            if rim.height != target_h:
+                rim = rim.resize((int(rim.width * target_h / rim.height), target_h))
+            spread = Image.new("RGB", (lim.width + rim.width, target_h))
+            spread.paste(lim.convert("RGB"), (0, 0))
+            spread.paste(rim.convert("RGB"), (lim.width, 0))
+            spread.save(illus_dir / spread_name)
+        # Anchor the spread on the art page's dominant illustration; drop the art page's
+        # other illustration crops (an art page is normally a single asset).
+        art_dom = _dominant_asset(art_p)
+        for a in art_p["visual_assets"]:
+            if a is art_dom or is_ornament_or_divider(a) or not a.get("cropped_image"):
+                continue
+            (illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
+            a["cropped_image"] = None
+        if art_dom and art_dom.get("cropped_image"):
+            (illus_dir.parent / art_dom["cropped_image"]).unlink(missing_ok=True)
+        if art_dom:
+            art_dom["cropped_image"] = f"illustrations/{spread_name}"
+        # On the opener page, drop narrow continuation strips (a bleed of the facing art);
+        # keep standalone interior illustrations (e.g. p0073's helmet).
+        for a in opener_p["visual_assets"]:
+            if not a.get("cropped_image") or is_ornament_or_divider(a):
+                continue
+            b = a.get("bbox_1000") or []
+            if len(b) == 4 and (b[3] - b[1]) < 400:
+                (illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
+                a["cropped_image"] = None
+        stitched_pairs.add(pno)
 
     # Stitch two-page advertisements: facing pair 2N + 2N+1 where BOTH pages are
     # page_type == "advertisement" -> combine the full page scans into one image so the
