@@ -63,6 +63,14 @@ TRUE_PREFIXES = {
     "twentieth", "nineteenth", "twenty", "thirty", "forty", "fifty", "less", "than",
 }
 
+# Sentence-terminal punctuation followed by a RUN of closing quotes/brackets,
+# then end-of-line. The * (not the old ?) handles the VLM's paired close-quotes
+# (e.g. ugly woman.’’ on page 17 of Analog 1985-01) which the single-optional
+# close-quote regex missed, wrongly joining the next paragraph (bug B).
+SENT_END = re.compile('[.!?…][”’"\'\\)\\]]*$')
+# First character of a new paragraph: opening quote, capital, digit, or mark.
+NEW_PARA_START = re.compile('^[“”‘’"\'(*#A-Z0-9]')
+
 
 def slugify(text: str) -> str:
     clean = re.sub(r"[*`_#<>]", "", text)
@@ -167,14 +175,14 @@ def split_paragraphs(text: str, role: str) -> list[str]:
         for b in raw_blocks:
             joined = re.sub(r"\s*\n\s*", " ", b.strip()).lstrip()
             if joined:
-                paras.extend(resplit_collapsed_prose(joined))
+                paras.append(joined)
         return paras
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return list()
     if len(lines) == 1:
-        return resplit_collapsed_prose(lines.pop(0).lstrip())
+        return [lines.pop(0).lstrip()]
 
     paras = list()
     buf = lines.pop(0).lstrip()
@@ -182,20 +190,20 @@ def split_paragraphs(text: str, role: str) -> list[str]:
         nxt = nxt.lstrip()
         if re.fullmatch(r"[\*\.\•\s]{3,}", nxt):
             if buf:
-                paras.extend(resplit_collapsed_prose(buf))
+                paras.append(buf)
             paras.append("* * *")
             buf = ""
             continue
         if not buf:
             buf = nxt
             continue
-        if re.search(r'[.!?]["”’\')\]]?$', buf) and re.match(r'^["“‘\'(*#A-Z0-9]', nxt):
-            paras.extend(resplit_collapsed_prose(buf))
+        if re.search(SENT_END, buf) and re.match(NEW_PARA_START, nxt):
+            paras.append(buf)
             buf = nxt
         else:
             buf = f"{buf} {nxt}"
     if buf:
-        paras.extend(resplit_collapsed_prose(buf))
+        paras.append(buf)
     return paras
 
 
@@ -542,13 +550,19 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
             (illus_dir.parent / art_dom["cropped_image"]).unlink(missing_ok=True)
         if art_dom:
             art_dom["cropped_image"] = f"illustrations/{spread_name}"
-        # On the opener page, drop narrow continuation strips (a bleed of the facing art);
-        # keep standalone interior illustrations (e.g. p0073's helmet).
+        # On the opener page, drop illustrations that touch the edge FACING the art
+        # page -- these are a bleed/continuation of the facing artwork (the art page's
+        # illustration continues onto the opener's facing margin), not standalone
+        # figures. Layout primitive only: the VLM's content description is unreliable
+        # (it called p0073's medical-device crop a "futuristic domed helmet"). Art page
+        # is the left page => the opener's LEFT edge faces it (xmin < 60); art page is
+        # the right page => the opener's RIGHT edge faces it (xmax > 940).
+        facing_left = art_p is left_p
         for a in opener_p["visual_assets"]:
             if not a.get("cropped_image") or is_ornament_or_divider(a):
                 continue
             b = a.get("bbox_1000") or []
-            if len(b) == 4 and (b[3] - b[1]) < 400:
+            if len(b) == 4 and (b[1] < 60 if facing_left else b[3] > 940):
                 (illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
                 a["cropped_image"] = None
         stitched_pairs.add(pno)
@@ -644,7 +658,7 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
             and out_blocks
             and out_roles[-1] == "body"
             and not out_blocks[-1].startswith(("#", ">", "|", "![", "* * *", "---"))
-            and not re.search(r'[.!?]["”’\')\]]?$', out_blocks[-1])
+            and not re.search(SENT_END, out_blocks[-1])
             and not txt.startswith(("#", "* * *", "---"))
         ):
             paras = txt.split("\n\n")
@@ -953,6 +967,8 @@ def main():
 
     if masthead_box:
         single_lines += ["\n## Masthead & Staff\n", "| Staff & Publishing Details |", "| :--- |"] + [f"| {ln.strip()} |" for blk in masthead_box for ln in blk.splitlines() if ln.strip()]
+    if ad_entries:
+        single_lines += ["\n## Advertisements\n", f"[Advertisement Index ( {len(ad_entries)} ads )]({slug}/advertisements/contents.md)\n"]
     single_lines.append("\n---\n")
     for it in sorted(rendered_items, key=lambda x: x["page"]):
         single_lines += [it["single_heading"] + "\n", it["body_single"] + "\n", "[↑ Back to Table of Contents](#table-of-contents)\n\n---\n"]
