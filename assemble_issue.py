@@ -76,6 +76,14 @@ TRUE_PREFIXES = {
     "twentieth", "nineteenth", "twenty", "thirty", "forty", "fifty", "less", "than",
 }
 
+# Sentence-terminal punctuation followed by a RUN of closing quotes/brackets,
+# then end-of-line. The * (not the old ?) handles the VLM's paired close-quotes
+# (e.g. ugly woman.’’ on page 17 of Analog 1985-01) which the single-optional
+# close-quote regex missed, wrongly joining the next paragraph (bug B).
+SENT_END = re.compile('[.!?…][”’"\'\\)\\]]*$')
+# First character of a new paragraph: opening quote, capital, digit, or mark.
+NEW_PARA_START = re.compile('^[“”‘’"\'(*#A-Z0-9]')
+
 
 def slugify(text: str) -> str:
     clean = re.sub(r"[*`_#<>]", "", text)
@@ -452,6 +460,7 @@ def split_paragraphs(text: str, role: str) -> list[str]:
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         return ["  \n".join(lines)] if len(lines) > 1 else lines
 
+<<<<<<< HEAD
     # Body prose: paragraph boundaries come from the geometric indentation rule
     # applied later to element bboxes (see stitch_and_render_elements), never
     # from quote characters or terminal punctuation. Inside one element we
@@ -463,6 +472,43 @@ def split_paragraphs(text: str, role: str) -> list[str]:
     # successfully segmented; it cannot recover what the VLM collapsed (those
     # need the upstream ocr_pipeline to stop joining them).
     paras = [re.sub(r"\s+", " ", b).strip() for b in re.split(r"\n+", text) if b.strip()]
+=======
+    if "\n\n" in text:
+        raw_blocks = re.split(r"\n\s*\n+", text)
+        paras = list()
+        for b in raw_blocks:
+            joined = re.sub(r"\s*\n\s*", " ", b.strip()).lstrip()
+            if joined:
+                paras.append(joined)
+        return paras
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return list()
+    if len(lines) == 1:
+        return [lines.pop(0).lstrip()]
+
+    paras = list()
+    buf = lines.pop(0).lstrip()
+    for nxt in lines:
+        nxt = nxt.lstrip()
+        if re.fullmatch(r"[\*\.\•\s]{3,}", nxt):
+            if buf:
+                paras.append(buf)
+            paras.append("* * *")
+            buf = ""
+            continue
+        if not buf:
+            buf = nxt
+            continue
+        if re.search(SENT_END, buf) and re.match(NEW_PARA_START, nxt):
+            paras.append(buf)
+            buf = nxt
+        else:
+            buf = f"{buf} {nxt}"
+    if buf:
+        paras.append(buf)
+>>>>>>> f7046ac0360d082778b988929b648445644114b4
     return paras
 
 
@@ -820,12 +866,43 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
             spread.paste(lim.convert("RGB"), (0, 0))
             spread.paste(strip.convert("RGB"), (lim.width, int(symin * scale)))
             spread.save(illus_dir / spread_name)
+<<<<<<< HEAD
         # Replace the left dominant crop and the right strip crop with the single spliced image.
         (illus_dir.parent / la["cropped_image"]).unlink(missing_ok=True)
         (illus_dir.parent / r_strip["cropped_image"]).unlink(missing_ok=True)
         la["cropped_image"] = f"illustrations/{spread_name}"
         la["description"] = f"{la.get('description', '')} (continued as strip on facing page)".strip()
         r_strip["cropped_image"] = None
+=======
+        # Anchor the spread on the art page's dominant illustration; drop the art page's
+        # other illustration crops (an art page is normally a single asset).
+        art_dom = _dominant_asset(art_p)
+        for a in art_p["visual_assets"]:
+            if a is art_dom or is_ornament_or_divider(a) or not a.get("cropped_image"):
+                continue
+            (illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
+            a["cropped_image"] = None
+        if art_dom and art_dom.get("cropped_image"):
+            (illus_dir.parent / art_dom["cropped_image"]).unlink(missing_ok=True)
+        if art_dom:
+            art_dom["cropped_image"] = f"illustrations/{spread_name}"
+        # On the opener page, drop illustrations that touch the edge FACING the art
+        # page -- these are a bleed/continuation of the facing artwork (the art page's
+        # illustration continues onto the opener's facing margin), not standalone
+        # figures. Layout primitive only: the VLM's content description is unreliable
+        # (it called p0073's medical-device crop a "futuristic domed helmet"). Art page
+        # is the left page => the opener's LEFT edge faces it (xmin < 60); art page is
+        # the right page => the opener's RIGHT edge faces it (xmax > 940).
+        facing_left = art_p is left_p
+        for a in opener_p["visual_assets"]:
+            if not a.get("cropped_image") or is_ornament_or_divider(a):
+                continue
+            b = a.get("bbox_1000") or []
+            if len(b) == 4 and (b[1] < 60 if facing_left else b[3] > 940):
+                (illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
+                a["cropped_image"] = None
+        stitched_pairs.add(pno)
+>>>>>>> f7046ac0360d082778b988929b648445644114b4
 
     # Stitch two-page advertisements: facing pair 2N + 2N+1 where BOTH pages are
     # page_type == "advertisement" -> combine the full page scans into one image so the
@@ -940,9 +1017,45 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
             out_roles.append("graphic_text")
             continue
 
+<<<<<<< HEAD
         if role != "body":
             flush_paragraph()
             flush_images()
+=======
+        # Merge across blocks ONLY when both previous and current blocks are body prose
+        if (
+            role == "body"
+            and out_blocks
+            and out_roles[-1] == "body"
+            and not out_blocks[-1].startswith(("#", ">", "|", "![", "* * *", "---"))
+            and not re.search(SENT_END, out_blocks[-1])
+            and not txt.startswith(("#", "* * *", "---"))
+        ):
+            paras = txt.split("\n\n")
+            first_p = paras.pop(0).lstrip()
+            out_blocks[-1] = repair_hyphens(f"{out_blocks[-1]} {first_p}")
+            if pending_images:
+                for img_md in pending_images:
+                    out_blocks.append(img_md)
+                    out_roles.append("image")
+                pending_images.clear()
+            for rem in paras:
+                out_blocks.append(rem.lstrip())
+                out_roles.append("body")
+            continue
+
+        if pending_images:
+            for img_md in pending_images:
+                out_blocks.append(img_md)
+                out_roles.append("image")
+            pending_images.clear()
+
+        if role == "body":
+            cleaned = "\n\n".join(p.lstrip() for p in txt.split("\n\n") if p.strip())
+            out_blocks.append(cleaned)
+            out_roles.append("body")
+        else:
+>>>>>>> f7046ac0360d082778b988929b648445644114b4
             out_blocks.append(txt)
             out_roles.append(role)
             continue
@@ -1297,6 +1410,8 @@ def main():
 
     if masthead_box:
         single_lines += ["\n## Masthead & Staff\n", "| Staff & Publishing Details |", "| :--- |"] + [f"| {ln.strip()} |" for blk in masthead_box for ln in blk.splitlines() if ln.strip()]
+    if ad_entries:
+        single_lines += ["\n## Advertisements\n", f"[Advertisement Index ( {len(ad_entries)} ads )]({slug}/advertisements/contents.md)\n"]
     single_lines.append("\n---\n")
     for it in sorted(rendered_items, key=lambda x: x["page"]):
         single_lines += [it["single_heading"] + "\n", it["body_single"] + "\n", "[↑ Back to Table of Contents](#table-of-contents)\n\n---\n"]
