@@ -148,16 +148,29 @@ def repair_hyphens(text: str) -> str:
 # geometric rule, applied in stitch_and_render_elements() while walking the
 # per-page text elements in reading order (bbox_1000 ymin order):
 #
-#     page_left_margin = modal (falling back to minimum) xmin of the page's
-#                        body text
-#     new paragraph    iff (xmin - page_left_margin) > PARA_INDENT_THRESHOLD
-#     otherwise        merge into the current paragraph with a single space
+#     column_margins = per-column left margins of the page's body text
+#                     (see page_column_margins; a two-column page has two)
+#     col_margin    = the margin of the column this element's xmin falls into
+#     new paragraph iff (xmin - col_margin) > PARA_INDENT_THRESHOLD
+#     otherwise     merge into the current paragraph with a single space
+#
+# Per-column margins are essential: on a two-column page a single page-wide
+# margin would force every column-2 line to start a new paragraph (its xmin
+# is ~400 units right of column 1's margin), breaking column-to-column
+# continuation of the last paragraph. Using each element's own column margin
+# means a column-2 line at the column-2 margin continues the previous
+# paragraph, and only an INDENTED column-2 line (a real new paragraph) breaks.
 #
 # Because the rule is per-line geometric, the cross-page case falls out for
-# free: the first line of a page that sits at that page's left margin is a
-# continuation of the previous page's last paragraph, and merges into it.
+# free: the first line of a page that sits at that page's (first) column
+# margin is a continuation of the previous page's last paragraph, and merges
+# into it. The intra-page column-1-to-column-2 continuation is handled the
+# same way, via the column-2 element's own column margin.
 # ---------------------------------------------------------------------------
 PARA_INDENT_THRESHOLD = 30  # ~2 ems in the 1000x1000 normalized bbox space
+COLUMN_GAP_THRESHOLD = 200  # min gap between distinct body xmins that signals
+                             # a new text column on a multi-column page; the
+                             # page-text gutter in this magazine is ~400 units
 
 
 # ---------------------------------------------------------------------------
@@ -414,14 +427,17 @@ def recover_paragraph_boundaries(page: dict, work_dir: Path, predictor=None) -> 
 
 
 
-def page_left_margin(elements: list[dict]) -> int | None:
-    """Left margin (xmin) of a page's body text.
+def page_column_margins(elements: list[dict]) -> list[int]:
+    """Left margins of each text column on a page, sorted left-to-right.
 
-    Wrapped-paragraph continuation lines all return to the left margin, so the
-    modal xmin of the page's body elements IS the margin; the minimum covers
-    pages with too few lines to form a mode. VLM bbox jitter is absorbed by
-    bucketing xmins into 10-unit bins and taking the leftmost xmin inside the
-    modal bin.
+    A two-column page has two clusters of body-element xmins separated by a
+    wide gutter; each cluster's margin is its minimum xmin. We detect the
+    clusters by a gap heuristic: sort the distinct xmins, and any gap larger
+    than COLUMN_GAP_THRESHOLD starts a new column. VLM bbox jitter is absorbed
+    by bucketing xmins into 10-unit bins first.
+
+    Returns at least one margin when the page has body text; an empty list
+    when it has none. A single-column page returns [margin].
     """
     xmins = [
         el["bbox_1000"][1]
@@ -429,14 +445,42 @@ def page_left_margin(elements: list[dict]) -> int | None:
         if el.get("role") == "body" and len(el.get("bbox_1000") or list()) == 4
     ]
     if not xmins:
-        return None
-    bins = dict()
+        return list()
+    # Bucket into 10-unit bins, keep one representative xmin per occupied bin.
+    bins: dict[int, int] = {}
     for x in xmins:
-        bins[x // 10] = bins.get(x // 10, 0) + 1
-    modal_bin, modal_count = max(bins.items(), key=lambda kv: (kv[1], -kv[0]))
-    if modal_count >= 2:
-        return min(x for x in xmins if x // 10 == modal_bin)
-    return min(xmins)
+        b = x // 10
+        if b not in bins or x < bins[b]:
+            bins[b] = x
+    distinct = sorted(bins.values())
+    if len(distinct) == 1:
+        return [distinct[0]]
+    # Split into columns wherever the gap between consecutive distinct xmins
+    # exceeds the threshold. Each resulting cluster's margin is its min xmin.
+    columns: list[list[int]] = [[distinct[0]]]
+    for prev, cur in zip(distinct, distinct[1:]):
+        if cur - prev > COLUMN_GAP_THRESHOLD:
+            columns.append([cur])
+        else:
+            columns[-1].append(cur)
+    return [min(col) for col in columns]
+
+
+def column_margin_for(margins: list[int], xmin: int) -> int | None:
+    """Given a page's per-column margins (left-to-right), return the margin of
+    the column an element's xmin falls into. An xmin is assigned to the
+    rightmost column whose margin is <= xmin (so a column-2 line at xmin=517
+    with margins [19, 517] returns 517, not 19). Returns None if margins is
+    empty or xmin is left of the first column (shouldn't happen for body)."""
+    if not margins:
+        return None
+    chosen = margins[0]
+    for m in margins:
+        if xmin >= m:
+            chosen = m
+        else:
+            break
+    return chosen
 
 
 def split_paragraphs(text: str, role: str) -> list[str]:
@@ -869,12 +913,16 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
     """Assemble markdown from per-page text elements walked in reading order.
 
     Body paragraphs are separated by ONE indentation rule (see
-    page_left_margin): an element whose xmin is more than
-    PARA_INDENT_THRESHOLD right of its page's left margin starts a new
-    paragraph; otherwise it merges into the current paragraph with a single
-    space. No quote-character heuristics anywhere. The open paragraph runs
-    across page boundaries, so the first line of a page at that page's left
-    margin continues the previous page's last paragraph.
+    page_column_margins / column_margin_for): an element whose xmin is more
+    than PARA_INDENT_THRESHOLD right of ITS OWN COLUMN's left margin starts a
+    new paragraph; otherwise it merges into the current paragraph with a
+    single space. No quote-character heuristics anywhere. Per-column margins
+    are what let a paragraph that continues from the bottom of column 1 to
+    the top of column 2 (same page) stay one paragraph: the column-2 line sits
+    at the column-2 margin, so it merges rather than breaking. The open
+    paragraph also runs across page boundaries, so the first line of a page
+    at that page's first column margin continues the previous page's last
+    paragraph.
     """
     skip_roles = {"running_header", "running_footer", "page_number", "masthead", "continuation_marker", "advertisement"}
     out_blocks = list()
@@ -957,7 +1005,11 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
 
         bbox = el.get("bbox_1000") or list()
         xmin = bbox[1] if len(bbox) == 4 else 0
-        margin = margins.get(el.get("_page_num", 0))
+        # page_margins[page] is a list of per-column left margins; pick the one
+        # for this element's column so a column-2 line is compared to the
+        # column-2 margin, not the page-wide (column-1) margin.
+        col_margins = margins.get(el.get("_page_num", 0)) or list()
+        margin = column_margin_for(col_margins, xmin) if col_margins else None
 
         # An element may carry several VLM-marked chunks (blank-line separated);
         # each chunk after the first starts a new paragraph. Only the element's
@@ -1146,11 +1198,15 @@ def main():
     page_by_num = {p["page_num"]: p for p in pages}
     max_page = max(page_by_num)
 
-    # Per-page left margin of the body text, used by the indentation paragraph
-    # rule in stitch_and_render_elements(). Computed from each FULL page's body
-    # elements so mixed pages (two articles sharing a page) still get the true
-    # column margin.
-    page_margins = {p["page_num"]: page_left_margin(p["elements"]) for p in pages}
+    # Per-page column margins of the body text, used by the indentation
+    # paragraph rule in stitch_and_render_elements(). Computed from each FULL
+    # page's body elements so mixed pages (two articles sharing a page) still
+    # get the true column margins. Each value is a list of column left margins
+    # (one for a single-column page, two for a two-column page) so the
+    # continuation rule can compare an element's xmin to its OWN column's
+    # margin instead of a single page-wide margin (which would break
+    # column-1-to-column-2 paragraph continuation).
+    page_margins = {p["page_num"]: page_column_margins(p["elements"]) for p in pages}
 
     sorted_entries = sorted(entries, key=lambda e: e["start_page"])
     for idx, ent in enumerate(sorted_entries):
