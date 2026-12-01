@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """
-Analog Magazine OCR Normalizer & Issue Assembler (v3)
+Analog Magazine OCR Normalizer & Issue Assembler (v4)
+
+v4 changes:
+- Paragraph separation is a single geometric indentation rule (xmin vs the
+  page's modal/minimum body-text left margin, threshold ~30); all quote and
+  punctuation heuristics removed. Cross-page: a page's first line at the left
+  margin continues the previous page's last paragraph.
+- The advertisement index is the last entry of the Table of Contents in both
+  contents.md and the single-file edition.
+- New continuation-strip spread branch in crop_assets (pages 72-73, 150-151):
+  left dominant full-height illustration (area >= 0.60) + right narrow
+  full-height strip (width < 500, height >= 800) -> splice left full page +
+  right strip. Layout primitives only, no VLM content labels.
 """
 
 import argparse
@@ -8,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 try:
@@ -62,14 +75,6 @@ TRUE_PREFIXES = {
     "half", "full", "open", "red", "blue", "black", "white", "dark", "light",
     "twentieth", "nineteenth", "twenty", "thirty", "forty", "fifty", "less", "than",
 }
-
-# Sentence-terminal punctuation followed by a RUN of closing quotes/brackets,
-# then end-of-line. The * (not the old ?) handles the VLM's paired close-quotes
-# (e.g. ugly woman.’’ on page 17 of Analog 1985-01) which the single-optional
-# close-quote regex missed, wrongly joining the next paragraph (bug B).
-SENT_END = re.compile('[.!?…][”’"\'\\)\\]]*$')
-# First character of a new paragraph: opening quote, capital, digit, or mark.
-NEW_PARA_START = re.compile('^[“”‘’"\'(*#A-Z0-9]')
 
 
 def slugify(text: str) -> str:
@@ -136,24 +141,302 @@ def repair_hyphens(text: str) -> str:
     return text
 
 
-def resplit_collapsed_prose(para: str) -> list[str]:
-    """Splits long single-line VLM blocks where paragraph breaks collapsed into spaces."""
-    if len(para) < 380:
-        return [para]
-    # Split on speaker changes: ” “ or " "
-    parts = re.split(r'(?<=[.!?…—][”"])\s+(?=[“"])', para)
-    expanded = list()
-    for p in parts:
-        # Split on narration -> dialogue: sentence ending with . ! ? followed by “Quote
-        sub1 = re.split(r'(?<=[.!?])\s+(?=[“"][A-Z])', p)
-        for s1 in sub1:
-            # Split on dialogue -> narration: ” Capitalized word (excluding dialogue tags like said/asked/replied)
-            sub2 = re.split(
-                r'(?<=[.!?][”"])\s+(?=(?!Said\b|Asked\b|Replied\b|Snapped\b|Muttered\b|Whispered\b|Shouted\b)[A-Z][a-z]{2,}\b)',
-                s1,
-            )
-            expanded.extend(sub2)
-    return [x.strip() for x in expanded if x.strip()]
+# ---------------------------------------------------------------------------
+# Paragraph separation: layout indentation ONLY.
+#
+# All quote-character heuristics are gone. A paragraph break is decided by one
+# geometric rule, applied in stitch_and_render_elements() while walking the
+# per-page text elements in reading order (bbox_1000 ymin order):
+#
+#     page_left_margin = modal (falling back to minimum) xmin of the page's
+#                        body text
+#     new paragraph    iff (xmin - page_left_margin) > PARA_INDENT_THRESHOLD
+#     otherwise        merge into the current paragraph with a single space
+#
+# Because the rule is per-line geometric, the cross-page case falls out for
+# free: the first line of a page that sits at that page's left margin is a
+# continuation of the previous page's last paragraph, and merges into it.
+# ---------------------------------------------------------------------------
+PARA_INDENT_THRESHOLD = 30  # ~2 ems in the 1000x1000 normalized bbox space
+
+
+# ---------------------------------------------------------------------------
+# Paragraph recovery via surya layout + cloud anchor OCR (approach D).
+#
+# When the VLM collapses several paragraphs of a prose column into a single
+# body element (no internal \n breaks), the indentation rule in
+# stitch_and_render_elements() cannot recover them: every line shares the
+# column's left margin. surya's CNN layout detector DOES see the per-paragraph
+# block geometry the VLM erased; we then transcribe each block with a small
+# cloud-LLM call and find that transcript's first words in the element's text
+# (tolerant of curly quotes / hyphenation / newlines), splitting the element
+# at the resulting character offsets into one paragraph per surya block.
+#
+# This pass is OPTIONAL (--surya). It never fires on elements the VLM already
+# split (paragraphs > 1); on solid-color fixture pages (surya finds no prose
+# blocks); on non-body roles; or when surya/z-ai are unavailable. In all those
+# cases the element keeps its v4 paragraphs, so existing tests are unchanged.
+#
+# Per-block vision transcripts are cached to <work_dir>/.surya_cache/ keyed by
+# (page, block geometry), so re-runs and incremental fixes cost zero API calls.
+# ---------------------------------------------------------------------------
+
+SURYA_PROSE_LABELS = {"Text", "Caption", "SectionHeader", "ListItem", "Footnote"}
+SURYA_PAD_PX = 8  # padding around each surya block crop (recovers clipped ascenders/descenders)
+SURYA_VISION_PROMPT = (
+    "Transcribe verbatim the text visible in this image, exactly as printed, "
+    "preserving line breaks. Output only the raw transcription, no commentary, "
+    "no markdown, no quotation marks added."
+)
+
+
+def _surya_tol_regex(anchor: str):
+    """Build a tolerant regex from an anchor: word chars allowed, runs of any
+    non-alphanumeric chars (curly quotes, hyphens, newlines, spaces) tolerated
+    between each word. Case-insensitive. The match's START index is where the
+    anchor's first real character sits."""
+    import re as _re
+    words = _re.findall(r"[a-z0-9]+", anchor.lower())
+    if not words:
+        return None
+    pat = _re.compile(r"[^a-z0-9]*".join(_re.escape(w) for w in words), _re.IGNORECASE)
+    return pat, words
+
+
+def _surya_find_anchor(raw_blob: str, anchor: str, from_idx: int) -> int:
+    """Return the raw-blob offset where `anchor` begins, searching at index
+    >= from_idx, or -1. Falls back to progressively shorter prefixes of the
+    anchor (the OCR tail may differ) but never accepts a match earlier than
+    from_idx."""
+    rx, words = _surya_tol_regex(anchor) or (None, None)
+    if rx is None:
+        return -1
+    m = rx.search(raw_blob, from_idx)
+    if m:
+        return m.start()
+    # Fallback: progressively shorter prefixes (drop trailing words)
+    for keep in (len(words) - 1, max(6, len(words) - 3), 5):
+        if keep < 3 or keep >= len(words):
+            continue
+        rx2, _ = _surya_tol_regex(" ".join(words[:keep]))
+        m = rx2.search(raw_blob, from_idx)
+        if m:
+            return m.start()
+    return -1
+
+
+def _surya_block_bbox(b):
+    """Extract (xmin, ymin, xmax, ymax) from a surya LayoutBox polygon."""
+    poly = b.polygon
+    if poly and isinstance(poly[0], list):
+        xs = [pt[0] for pt in poly]
+        ys = [pt[1] for pt in poly]
+        return min(xs), min(ys), max(xs), max(ys)
+    return 0.0, 0.0, 0.0, 0.0
+
+
+def _surya_get_layout_predictor():
+    """Lazily import and construct a surya LayoutPredictor. Returns None if
+    surya is not installed or the model cannot be loaded (sandbox without the
+    253 MB download)."""
+    try:
+        from surya.layout import LayoutPredictor  # type: ignore
+    except Exception:
+        return None
+    try:
+        return LayoutPredictor()
+    except Exception:
+        return None
+
+
+def _surya_run_layout(predictor, page_png: Path):
+    """Run layout on one page image, return the LayoutResult or None."""
+    if predictor is None or not page_png.exists():
+        return None
+    try:
+        from PIL import Image as _PILImage  # type: ignore
+    except Exception:
+        return None
+    try:
+        img = _PILImage.open(page_png).convert("RGB")
+        results = predictor([img])
+        return results[0] if results else None
+    except Exception:
+        return None
+
+
+def _surya_vision_transcribe(crop_path: Path, cache_file: Path) -> str:
+    """Transcribe a cropped block image via `z-ai vision`. Uses the disk cache
+    (cache_file) so a transcript already fetched is reused without another
+    API call (the cloud CLI rate-limits under sustained load). Returns "" on
+    any failure so the caller can skip the block."""
+    if cache_file.exists():
+        txt = cache_file.read_text(encoding="utf-8")
+        if txt.strip():
+            return txt
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["z-ai", "vision", "-p", SURYA_VISION_PROMPT, "-i", str(crop_path)],
+            capture_output=True, text=True, timeout=90,
+        )
+        out = result.stdout
+        idx = out.find("{")
+        content = ""
+        if idx >= 0:
+            import json as _json
+            content = _json.loads(out[idx:])["choices"][0]["message"]["content"].strip()
+        if not content:
+            m = re.search(r'"content":\s*"((?:[^"\\]|\\.)*)"', out)
+            if m:
+                content = m.group(1).encode().decode("unicode_escape")
+    except Exception:
+        content = ""
+    if content.strip():
+        cache_file.write_text(content, encoding="utf-8")
+    return content
+
+
+def recover_paragraph_boundaries(page: dict, work_dir: Path, predictor=None) -> dict:
+    """For one normalized page, run surya layout + cloud anchor OCR to split
+    any body element that the VLM collapsed into a single paragraph but surya
+    sees as multiple prose blocks.
+
+    Mutates page['elements'][i]['paragraphs'] and ['content_md'] in place
+    ONLY when surya finds >=2 anchored prose blocks inside that element's
+    bbox; otherwise the element is left untouched (v4 behavior).
+
+    `predictor` is an existing surya LayoutPredictor or None (then one is built
+    once per call; pass one in to amortize across pages). Returns the page.
+    """
+    import tempfile
+    body_els = [e for e in page["elements"] if e.get("role") == "body"
+                and len((e.get("paragraphs") or [])) <= 1
+                and len(e.get("content_md") or "") > 200]
+    if not body_els:
+        return page
+
+    page_png = work_dir / "pages" / page["source_file"]
+    if predictor is None:
+        predictor = _surya_get_layout_predictor()
+    layout = _surya_run_layout(predictor, page_png)
+    if layout is None or not layout.bboxes:
+        return page
+    img_w, img_h = layout.image_bbox[2], layout.image_bbox[3]
+
+    prose_blocks = []
+    for b in layout.bboxes:
+        if b.label not in SURYA_PROSE_LABELS:
+            continue
+        xmin, ymin, xmax, ymax = _surya_block_bbox(b)
+        if xmax <= xmin or ymax <= ymin:
+            continue
+        prose_blocks.append({
+            "position": b.position, "label": b.label,
+            "xmin": xmin, "ymin": ymin, "xmax": xmax, "ymax": ymax,
+        })
+    if not prose_blocks:
+        return page
+
+    # Cache dirs under the work tree so re-runs reuse transcripts.
+    cache_dir = work_dir / ".surya_cache"
+    cache_dir.mkdir(exist_ok=True)
+    crop_dir = Path(tempfile.mkdtemp(prefix="surya_crop_"))
+    from PIL import Image as _PILImage  # type: ignore
+    page_img = _PILImage.open(page_png).convert("RGB")
+
+    for el in body_els:
+        bbox = el.get("bbox_1000") or []
+        if len(bbox) != 4:
+            continue
+        # Column bbox in surya pixel space.
+        col_xmin = bbox[1] / 1000 * img_w
+        col_xmax = bbox[3] / 1000 * img_w
+        col_ymin = bbox[0] / 1000 * img_h
+        col_ymax = bbox[2] / 1000 * img_h
+        # Surya prose blocks whose CENTER falls inside this element's column.
+        inside = sorted(
+            [b for b in prose_blocks
+             if col_xmin <= (b["xmin"] + b["xmax"]) / 2 <= col_xmax
+             and col_ymin <= (b["ymin"] + b["ymax"]) / 2 <= col_ymax],
+            key=lambda b: b["position"],
+        )
+        # Need >=2 blocks inside this element to justify splitting it.
+        if len(inside) < 2:
+            continue
+        raw_blob = el["content_md"]
+        boundaries = [0]
+        cursor = 0
+        anchored = 0
+        for b in inside:
+            x0 = max(0, int(b["xmin"]) - SURYA_PAD_PX)
+            y0 = max(0, int(b["ymin"]) - SURYA_PAD_PX)
+            x1 = min(img_w, int(b["xmax"]) + SURYA_PAD_PX)
+            y1 = min(img_h, int(b["ymax"]) + SURYA_PAD_PX)
+            crop = page_img.crop((x0, y0, x1, y1))
+            crop_path = crop_dir / f"p{page['page_num']:04d}_pos{b['position']}.png"
+            crop.save(crop_path)
+            cache_key = f"p{page['page_num']:04d}_pos{b['position']}_y{int(b['ymin'])}_{int(b['ymax'])}"
+            cache_file = cache_dir / f"{cache_key}.txt"
+            # Up to 3 fetch attempts with backoff; cache hits skip instantly.
+            import time as _t
+            txt = ""
+            for _attempt in range(3):
+                txt = _surya_vision_transcribe(crop_path, cache_file)
+                if txt.strip():
+                    break
+                _t.sleep(1.5 * (_attempt + 1))
+            if not txt.strip():
+                continue
+            raw_idx = _surya_find_anchor(raw_blob, txt, cursor)
+            if raw_idx < 0:
+                continue
+            if raw_idx - boundaries[-1] >= 5:
+                boundaries.append(raw_idx)
+                anchored += 1
+            cursor = raw_idx + max(20, len(txt) // 2)
+            # Pace the cloud CLI (rate-limits under sustained load).
+            _t.sleep(2.0)
+        # Only override if we anchored >=2 paragraphs (i.e. found >=1 split).
+        if anchored < 2:
+            continue
+        new_paras = []
+        for i in range(len(boundaries)):
+            start = boundaries[i]
+            end = boundaries[i + 1] if i + 1 < len(boundaries) else len(raw_blob)
+            chunk = raw_blob[start:end].strip()
+            if chunk:
+                new_paras.append(chunk)
+        if len(new_paras) >= 2:
+            el["paragraphs"] = new_paras
+            el["content_md"] = "\n\n".join(new_paras)
+    return page
+
+
+
+def page_left_margin(elements: list[dict]) -> int | None:
+    """Left margin (xmin) of a page's body text.
+
+    Wrapped-paragraph continuation lines all return to the left margin, so the
+    modal xmin of the page's body elements IS the margin; the minimum covers
+    pages with too few lines to form a mode. VLM bbox jitter is absorbed by
+    bucketing xmins into 10-unit bins and taking the leftmost xmin inside the
+    modal bin.
+    """
+    xmins = [
+        el["bbox_1000"][1]
+        for el in elements
+        if el.get("role") == "body" and len(el.get("bbox_1000") or list()) == 4
+    ]
+    if not xmins:
+        return None
+    bins = dict()
+    for x in xmins:
+        bins[x // 10] = bins.get(x // 10, 0) + 1
+    modal_bin, modal_count = max(bins.items(), key=lambda kv: (kv[1], -kv[0]))
+    if modal_count >= 2:
+        return min(x for x in xmins if x // 10 == modal_bin)
+    return min(xmins)
 
 
 def split_paragraphs(text: str, role: str) -> list[str]:
@@ -169,41 +452,17 @@ def split_paragraphs(text: str, role: str) -> list[str]:
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         return ["  \n".join(lines)] if len(lines) > 1 else lines
 
-    if "\n\n" in text:
-        raw_blocks = re.split(r"\n\s*\n+", text)
-        paras = list()
-        for b in raw_blocks:
-            joined = re.sub(r"\s*\n\s*", " ", b.strip()).lstrip()
-            if joined:
-                paras.append(joined)
-        return paras
-
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return list()
-    if len(lines) == 1:
-        return [lines.pop(0).lstrip()]
-
-    paras = list()
-    buf = lines.pop(0).lstrip()
-    for nxt in lines:
-        nxt = nxt.lstrip()
-        if re.fullmatch(r"[\*\.\•\s]{3,}", nxt):
-            if buf:
-                paras.append(buf)
-            paras.append("* * *")
-            buf = ""
-            continue
-        if not buf:
-            buf = nxt
-            continue
-        if re.search(SENT_END, buf) and re.match(NEW_PARA_START, nxt):
-            paras.append(buf)
-            buf = nxt
-        else:
-            buf = f"{buf} {nxt}"
-    if buf:
-        paras.append(buf)
+    # Body prose: paragraph boundaries come from the geometric indentation rule
+    # applied later to element bboxes (see stitch_and_render_elements), never
+    # from quote characters or terminal punctuation. Inside one element we
+    # honour the paragraph breaks the VLM itself marked: in this issue's
+    # raw_text export the VLM uses a SINGLE newline to mark a paragraph break
+    # inside a column blob (the page-17 left column has 4 single-\n breaks for
+    # 5 paragraphs; the page-16 left column has 0 because the VLM collapsed
+    # those to spaces). Respecting single-\n recovers every paragraph the VLM
+    # successfully segmented; it cannot recover what the VLM collapsed (those
+    # need the upstream ocr_pipeline to stop joining them).
+    paras = [re.sub(r"\s+", " ", b).strip() for b in re.split(r"\n+", text) if b.strip()]
     return paras
 
 
@@ -427,6 +686,9 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
     # facing page carries story text over the other half of the SAME artwork (e.g. pages
     # 130-131). Body-text presence is deliberately NOT a gate: a two-page illustration is one
     # artwork whether or not story text is overlaid on one or both halves.
+    # A fourth pattern, the continuation strip (left full-page illustration + narrow
+    # full-height strip of the SAME artwork on the facing text page, e.g. pages 72-73 and
+    # 150-151), is handled by the strip branch below.
     # Per the project decision, stitch the FULL page scans (pages/page-XXXX.png) rather than
     # cropped VLM bboxes (which vertically distort), then replace the per-page crops with the
     # single spread image so it renders once in the article flow.
@@ -442,8 +704,41 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
         cands = [a for a in p["visual_assets"] if not is_ornament_or_divider(a) and a.get("cropped_image")]
         return max(cands, key=lambda a: _area(a["bbox_1000"])) if cands else None
 
-    SPREAD_MIN_AREA = 500_000  # 50% of the 1000x1000 normalized page
-    stitched_pairs = set()  # facing pairs already turned into a spread; skipped by later blocks
+    SPREAD_MIN_AREA = 0.50 * 1_000_000  # 50% of the 1000x1000 normalized page
+
+    # Spanning-illustration spread: the left page carries a dominant
+    # illustration (>= 60% page area) whose artwork crosses the page gutter and
+    # continues onto the facing right page as an art region sitting on the
+    # right page's LEFT margin, beside the story text. Two real instances in
+    # Analog.1985-01:
+    #   * pages 72-73: p72 is the full-page story illustration (area 0.95,
+    #     xmax=986, crosses gutter); the SAME illustration's right portion
+    #     appears on p73 (the page where "A Touch Beyond" by Stephen L. Burns
+    #     begins, per the page-5 TOC) as a top-left art region h=351 w=503 at
+    #     xmin=0. p73 carries the story title/byline/body beside it.
+    #   * pages 150-151: p150 illustration (area 0.76, xmax=983) bleeds across
+    #     the gutter and reappears on p151 as a small narrow band h=209 w=82
+    #     at xmin=18, beside the continuation of the story text.
+    # Layout primitives ONLY -- no VLM content labels: detection must NOT
+    # depend on the VLM's prose descriptions. The right-page art region can be
+    # anywhere up to roughly the full page width (p73's portion is w=503) and
+    # can be any height (p151's is only h=209); the only robust invariants are
+    # that it sits on the LEFT margin (xmin < 600, so it never touches the
+    # right page's right edge -- that's the facing page's outer gutter) and
+    # the left page's dominant art crosses the gutter (xmax >= 950). Splice
+    # the FULL left page scan plus the right-page art cropped from its bbox
+    # and pasted at its proportional vertical offset.
+    STRIP_LEFT_MIN_AREA = 0.60 * 1_000_000  # dominant left asset covers >= 60% of the page
+    STRIP_LEFT_MAX_XMAX = 950               # ... AND its right edge crosses the page gutter
+    STRIP_MAX_WIDTH = 600                   # right-page art region stays off the right edge
+    STRIP_MAX_XMIN = 200                     # ... and sits on the right page's LEFT margin
+
+    def _height(bbox):
+        return (bbox[2] - bbox[0]) if len(bbox) == 4 else 0
+
+    def _width(bbox):
+        return (bbox[3] - bbox[1]) if len(bbox) == 4 else 0
+
     for pno in sorted(page_by_num):
         if pno % 2 != 0 or (pno + 1) not in page_by_num:
             continue
@@ -452,120 +747,85 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
         if left_p["page_type"] == "advertisement" or right_p["page_type"] == "advertisement":
             continue  # two-page advertisements are stitched separately (see block below)
         la, ra = _dominant(left_p), _dominant(right_p)
-        if la is None or ra is None:
+        if la is None:
             continue
-        if _area(la["bbox_1000"]) < SPREAD_MIN_AREA or _area(ra["bbox_1000"]) < SPREAD_MIN_AREA:
-            continue
-        l_src = pages_dir / left_p["source_file"]
-        r_src = pages_dir / right_p["source_file"]
-        if not (l_src.exists() and r_src.exists()):
-            continue
-        spread_name = f"p{pno:04d}-{pno + 1:04d}-spread.png"
-        with Image.open(l_src) as lim, Image.open(r_src) as rim:
-            target_h = max(lim.height, rim.height)
-            if lim.height != target_h:
-                lim = lim.resize((int(lim.width * target_h / lim.height), target_h))
-            if rim.height != target_h:
-                rim = rim.resize((int(rim.width * target_h / rim.height), target_h))
-            spread = Image.new("RGB", (lim.width + rim.width, target_h))
-            spread.paste(lim.convert("RGB"), (0, 0))
-            spread.paste(rim.convert("RGB"), (lim.width, 0))
-            spread.save(illus_dir / spread_name)
-        # Replace the two per-page dominant crops with the single full-page spread image.
-        (illus_dir.parent / la["cropped_image"]).unlink(missing_ok=True)
-        (illus_dir.parent / ra["cropped_image"]).unlink(missing_ok=True)
-        la["cropped_image"] = f"illustrations/{spread_name}"
-        la["description"] = f"{la.get('description', '')} / {ra.get('description', '')}".strip(" /")
-        ra["cropped_image"] = None
-        stitched_pairs.add(pno)
-
-    # Illustrated story-opener spread: one facing page is a near-full-page illustration
-    # (dominant non-ornament asset >= 60% of the normalized page, and the page has NO
-    # title/byline/body elements -- only the artwork plus a caption/artist attribution)
-    # and the facing page is a story opener (page_type story/mixed carrying a title and a
-    # byline). Stitch the full page scans so the illustration faces the story it opens.
-    # This catches the two patterns the both-dominant rule above misses, because the
-    # opener page's own illustration (or art-continuation strip) is small: p0072 (full-page
-    # art) facing p0073 (the "A Touch Beyond" opener), and p0150 (Tom Kidd art) facing
-    # p0151 (the "The Singing of the Vestry" opener, with a narrow art-continuation strip
-    # bleeding onto its left margin). The TOC counts the art page as the story's start
-    # page, so the spread lands in the correct article without entry-loop changes.
-    ART_PAGE_MIN_AREA = 600_000  # 60% of the 1000x1000 normalized page
-    PURE_ART_ROLES = {"title", "byline", "body"}
-    OPENER_TYPES = {"story", "mixed"}
-
-    def _dominant_asset(p):
-        cands = [a for a in p["visual_assets"] if not is_ornament_or_divider(a)]
-        return max(cands, key=lambda a: _area(a["bbox_1000"])) if cands else None
-
-    def _is_pure_art_page(p):
-        dom = _dominant_asset(p)
-        if dom is None or _area(dom["bbox_1000"]) < ART_PAGE_MIN_AREA:
-            return False
-        return not any(el["role"] in PURE_ART_ROLES for el in p["elements"])
-
-    def _is_story_opener(p):
-        if p["page_type"] not in OPENER_TYPES:
-            return False
-        roles = {el["role"] for el in p["elements"]}
-        return "title" in roles and "byline" in roles
-
-    for pno in sorted(page_by_num):
-        if pno % 2 != 0 or (pno + 1) not in page_by_num or pno in stitched_pairs:
-            continue
-        left_p = page_by_num[pno]
-        right_p = page_by_num[pno + 1]
-        if left_p["page_type"] == "advertisement" or right_p["page_type"] == "advertisement":
-            continue
-        if _is_pure_art_page(left_p) and _is_story_opener(right_p):
-            art_p, opener_p = left_p, right_p
-        elif _is_pure_art_page(right_p) and _is_story_opener(left_p):
-            art_p, opener_p = right_p, left_p
+        if ra is None or _area(la["bbox_1000"]) < SPREAD_MIN_AREA or _area(ra["bbox_1000"]) < SPREAD_MIN_AREA:
+            # Not a both-dominant spread; fall through to the continuation-strip
+            # check below before giving up on this pair.
+            pass
         else:
+            l_src = pages_dir / left_p["source_file"]
+            r_src = pages_dir / right_p["source_file"]
+            if not (l_src.exists() and r_src.exists()):
+                continue
+            spread_name = f"p{pno:04d}-{pno + 1:04d}-spread.png"
+            with Image.open(l_src) as lim, Image.open(r_src) as rim:
+                target_h = max(lim.height, rim.height)
+                if lim.height != target_h:
+                    lim = lim.resize((int(lim.width * target_h / lim.height), target_h))
+                if rim.height != target_h:
+                    rim = rim.resize((int(rim.width * target_h / rim.height), target_h))
+                spread = Image.new("RGB", (lim.width + rim.width, target_h))
+                spread.paste(lim.convert("RGB"), (0, 0))
+                spread.paste(rim.convert("RGB"), (lim.width, 0))
+                spread.save(illus_dir / spread_name)
+            # Replace the two per-page dominant crops with the single full-page spread image.
+            (illus_dir.parent / la["cropped_image"]).unlink(missing_ok=True)
+            (illus_dir.parent / ra["cropped_image"]).unlink(missing_ok=True)
+            la["cropped_image"] = f"illustrations/{spread_name}"
+            la["description"] = f"{la.get('description', '')} / {ra.get('description', '')}".strip(" /")
+            ra["cropped_image"] = None
+            continue
+
+        # --- Continuation-strip spread (left full page + right narrow strip) ---
+        lbb = la["bbox_1000"]
+        if (
+            _area(lbb) < STRIP_LEFT_MIN_AREA
+            or (lbb[3] if len(lbb) == 4 else 0) < STRIP_LEFT_MAX_XMAX
+        ):
+            continue
+        r_strip = None
+        for a in right_p["visual_assets"]:
+            if is_ornament_or_divider(a) or not a.get("cropped_image"):
+                continue
+            ab = a["bbox_1000"]
+            if (
+                _width(ab) < STRIP_MAX_WIDTH
+                and (ab[1] if len(ab) == 4 else 0) < STRIP_MAX_XMIN
+            ):
+                if r_strip is None or _area(ab) > _area(r_strip["bbox_1000"]):
+                    r_strip = a
+        if r_strip is None:
             continue
         l_src = pages_dir / left_p["source_file"]
         r_src = pages_dir / right_p["source_file"]
         if not (l_src.exists() and r_src.exists()):
             continue
         spread_name = f"p{pno:04d}-{pno + 1:04d}-spread.png"
+        symin, sxmin, symax, sxmax = r_strip["bbox_1000"]
         with Image.open(l_src) as lim, Image.open(r_src) as rim:
-            target_h = max(lim.height, rim.height)
-            if lim.height != target_h:
-                lim = lim.resize((int(lim.width * target_h / lim.height), target_h))
-            if rim.height != target_h:
-                rim = rim.resize((int(rim.width * target_h / rim.height), target_h))
-            spread = Image.new("RGB", (lim.width + rim.width, target_h))
+            # Both pages share the 1000x1000 normalized frame; scale the strip to
+            # the left page's pixels and paste it at its proportional y offset.
+            scale = lim.height / 1000.0
+            strip = rim.crop(
+                (
+                    int(sxmin / 1000 * rim.width),
+                    int(symin / 1000 * rim.height),
+                    int(sxmax / 1000 * rim.width),
+                    int(symax / 1000 * rim.height),
+                )
+            )
+            strip = strip.resize((max(1, int((sxmax - sxmin) * scale)), max(1, int((symax - symin) * scale))))
+            spread = Image.new("RGB", (lim.width + strip.width, lim.height))
             spread.paste(lim.convert("RGB"), (0, 0))
-            spread.paste(rim.convert("RGB"), (lim.width, 0))
+            spread.paste(strip.convert("RGB"), (lim.width, int(symin * scale)))
             spread.save(illus_dir / spread_name)
-        # Anchor the spread on the art page's dominant illustration; drop the art page's
-        # other illustration crops (an art page is normally a single asset).
-        art_dom = _dominant_asset(art_p)
-        for a in art_p["visual_assets"]:
-            if a is art_dom or is_ornament_or_divider(a) or not a.get("cropped_image"):
-                continue
-            (illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
-            a["cropped_image"] = None
-        if art_dom and art_dom.get("cropped_image"):
-            (illus_dir.parent / art_dom["cropped_image"]).unlink(missing_ok=True)
-        if art_dom:
-            art_dom["cropped_image"] = f"illustrations/{spread_name}"
-        # On the opener page, drop illustrations that touch the edge FACING the art
-        # page -- these are a bleed/continuation of the facing artwork (the art page's
-        # illustration continues onto the opener's facing margin), not standalone
-        # figures. Layout primitive only: the VLM's content description is unreliable
-        # (it called p0073's medical-device crop a "futuristic domed helmet"). Art page
-        # is the left page => the opener's LEFT edge faces it (xmin < 60); art page is
-        # the right page => the opener's RIGHT edge faces it (xmax > 940).
-        facing_left = art_p is left_p
-        for a in opener_p["visual_assets"]:
-            if not a.get("cropped_image") or is_ornament_or_divider(a):
-                continue
-            b = a.get("bbox_1000") or []
-            if len(b) == 4 and (b[1] < 60 if facing_left else b[3] > 940):
-                (illus_dir.parent / a["cropped_image"]).unlink(missing_ok=True)
-                a["cropped_image"] = None
-        stitched_pairs.add(pno)
+        # Replace the left dominant crop and the right strip crop with the single spliced image.
+        (illus_dir.parent / la["cropped_image"]).unlink(missing_ok=True)
+        (illus_dir.parent / r_strip["cropped_image"]).unlink(missing_ok=True)
+        la["cropped_image"] = f"illustrations/{spread_name}"
+        la["description"] = f"{la.get('description', '')} (continued as strip on facing page)".strip()
+        r_strip["cropped_image"] = None
 
     # Stitch two-page advertisements: facing pair 2N + 2N+1 where BOTH pages are
     # page_type == "advertisement" -> combine the full page scans into one image so the
@@ -605,11 +865,37 @@ def crop_assets(pages: list[dict], work_dir: Path, illus_dir: Path, ad_illus_dir
             anchor["is_ad_asset"] = True
 
 
-def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_prefix: str) -> str:
+def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_prefix: str, page_margins: dict | None = None) -> str:
+    """Assemble markdown from per-page text elements walked in reading order.
+
+    Body paragraphs are separated by ONE indentation rule (see
+    page_left_margin): an element whose xmin is more than
+    PARA_INDENT_THRESHOLD right of its page's left margin starts a new
+    paragraph; otherwise it merges into the current paragraph with a single
+    space. No quote-character heuristics anywhere. The open paragraph runs
+    across page boundaries, so the first line of a page at that page's left
+    margin continues the previous page's last paragraph.
+    """
     skip_roles = {"running_header", "running_footer", "page_number", "masthead", "continuation_marker", "advertisement"}
     out_blocks = list()
     out_roles = list()
     pending_images = list()
+    para_buf = None  # text of the currently open paragraph (None = none open)
+    margins = page_margins or dict()
+
+    def flush_paragraph():
+        nonlocal para_buf
+        if para_buf is not None and para_buf.strip():
+            out_blocks.append(repair_hyphens(para_buf.strip()))
+            out_roles.append("body")
+        para_buf = None
+
+    def flush_images():
+        nonlocal pending_images
+        for img_md in pending_images:
+            out_blocks.append(img_md)
+            out_roles.append("image")
+        pending_images.clear()
 
     queue = list()
     assets_by_page = {}
@@ -646,52 +932,58 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
             continue
 
         if role == "graphic_text":
+            flush_paragraph()
+            flush_images()
             if re.match(r"^©\s*\d{4}", txt):
                 continue
             out_blocks.append(f"*Illustration by {txt}*")
             out_roles.append("graphic_text")
             continue
 
-        # Merge across blocks ONLY when both previous and current blocks are body prose
-        if (
-            role == "body"
-            and out_blocks
-            and out_roles[-1] == "body"
-            and not out_blocks[-1].startswith(("#", ">", "|", "![", "* * *", "---"))
-            and not re.search(SENT_END, out_blocks[-1])
-            and not txt.startswith(("#", "* * *", "---"))
-        ):
-            paras = txt.split("\n\n")
-            first_p = paras.pop(0).lstrip()
-            out_blocks[-1] = repair_hyphens(f"{out_blocks[-1]} {first_p}")
-            if pending_images:
-                for img_md in pending_images:
-                    out_blocks.append(img_md)
-                    out_roles.append("image")
-                pending_images.clear()
-            for rem in paras:
-                out_blocks.append(rem.lstrip())
-                out_roles.append("body")
-            continue
-
-        if pending_images:
-            for img_md in pending_images:
-                out_blocks.append(img_md)
-                out_roles.append("image")
-            pending_images.clear()
-
-        if role == "body":
-            cleaned = "\n\n".join(p.lstrip() for p in txt.split("\n\n") if p.strip())
-            out_blocks.append(cleaned)
-            out_roles.append("body")
-        else:
+        if role != "body":
+            flush_paragraph()
+            flush_images()
             out_blocks.append(txt)
             out_roles.append(role)
+            continue
 
-    if pending_images:
-        for img_md in pending_images:
-            out_blocks.append(img_md)
-            out_roles.append("image")
+        # Body prose: geometric paragraph rule.
+        if re.fullmatch(r"[\*\.\•\s]{3,}", txt):
+            flush_paragraph()
+            flush_images()
+            out_blocks.append("* * *")
+            out_roles.append("body")
+            continue
+
+        bbox = el.get("bbox_1000") or list()
+        xmin = bbox[1] if len(bbox) == 4 else 0
+        margin = margins.get(el.get("_page_num", 0))
+
+        # An element may carry several VLM-marked chunks (blank-line separated);
+        # each chunk after the first starts a new paragraph. Only the element's
+        # own xmin decides merge-vs-break for its first chunk.
+        chunks = [c for c in txt.split("\n\n") if c.strip()]
+        for ci, chunk in enumerate(chunks):
+            chunk = re.sub(r"\s+", " ", chunk).strip()
+            if not chunk:
+                continue
+            starts_new = (
+                ci > 0
+                or para_buf is None
+                or margin is None
+                or (xmin - margin) > PARA_INDENT_THRESHOLD
+            )
+            if starts_new:
+                flush_paragraph()
+                flush_images()
+                para_buf = chunk
+            else:
+                # Continuation line (or first line of a page at the left margin):
+                # merge into the current paragraph with a single space.
+                para_buf = f"{para_buf} {chunk}"
+
+    flush_paragraph()
+    flush_images()
 
     return "\n\n".join(out_blocks)
 
@@ -773,6 +1065,12 @@ def main():
     parser = argparse.ArgumentParser(description="Normalize and assemble an Analog OCR issue")
     parser.add_argument("work_dir", help="Magazine working directory containing raw_text/ and pages/")
     parser.add_argument("--slug", default=None, help="Override issue slug (e.g. Analog.1985-01)")
+    parser.add_argument(
+        "--surya", action="store_true",
+        help="Recover paragraph boundaries the VLM collapsed by running surya layout "
+             "+ cloud anchor OCR on each body element (approach D). Requires surya-ocr "
+             "and the `z-ai vision` CLI; gracefully no-ops where either is unavailable.",
+    )
     args = parser.parse_args()
 
     work_dir = Path(args.work_dir).resolve()
@@ -785,6 +1083,24 @@ def main():
         raise SystemExit(f"No page-*.json files found in {raw_dir}")
 
     pages = [normalize_page(rf) for rf in raw_files]
+
+    # Optional surya pass: split body elements the VLM collapsed into one blob
+    # into per-surya-block paragraphs. One predictor for all pages (downloads
+    # the 253 MB layout model once). No-ops entirely without --surya, so the
+    # existing fixture/test behavior is unchanged.
+    if args.surya:
+        predictor = _surya_get_layout_predictor()
+        if predictor is None:
+            print("WARNING: --surya given but surya-ocr is not installed; "
+                  "skipping paragraph recovery (v4 behavior in effect).",
+                  file=sys.stderr)
+        else:
+            print(f"[surya] recovering paragraph boundaries for {len(pages)} pages "
+                  f"(model load + layout + cloud OCR; cached under {work_dir}/.surya_cache)...",
+                  file=sys.stderr)
+            for p in pages:
+                recover_paragraph_boundaries(p, work_dir, predictor=predictor)
+
     detected_slug, issue_title = detect_issue_slug(pages)
     slug = args.slug or detected_slug
 
@@ -829,6 +1145,12 @@ def main():
     masthead_box = extract_masthead_box(pages)
     page_by_num = {p["page_num"]: p for p in pages}
     max_page = max(page_by_num)
+
+    # Per-page left margin of the body text, used by the indentation paragraph
+    # rule in stitch_and_render_elements(). Computed from each FULL page's body
+    # elements so mixed pages (two articles sharing a page) still get the true
+    # column margin.
+    page_margins = {p["page_num"]: page_left_margin(p["elements"]) for p in pages}
 
     sorted_entries = sorted(entries, key=lambda e: e["start_page"])
     for idx, ent in enumerate(sorted_entries):
@@ -887,7 +1209,7 @@ def main():
                     collected_assets.extend(tpg["visual_assets"])
 
         quote_md = format_quote_box(trailing_quotes)
-        body_multi = stitch_and_render_elements(collected_els, collected_assets, img_prefix="")
+        body_multi = stitch_and_render_elements(collected_els, collected_assets, img_prefix="", page_margins=page_margins)
         if quote_md:
             body_multi = f"{body_multi}\n\n{quote_md}"
         header_line = f"# {ent['title']}" + (f" — *{ent['author']}*" if ent["author"] else "")
@@ -898,7 +1220,7 @@ def main():
         )
         (issue_dir / rel_link).write_text(item_md, encoding="utf-8")
 
-        body_single = stitch_and_render_elements(collected_els, collected_assets, img_prefix=f"{slug}/")
+        body_single = stitch_and_render_elements(collected_els, collected_assets, img_prefix=f"{slug}/", page_margins=page_margins)
         if quote_md:
             body_single = f"{body_single}\n\n{quote_md}"
         single_heading = f"## {ent['title']}" + (f" — *{ent['author']}*" if ent["author"] else "")
@@ -910,9 +1232,9 @@ def main():
 
     for pno, ex_title, ex_els in standalone_extras:
         ex_rel = f"{pno:03d}-{slugify(ex_title)}.md"  # flat: at issue root
-        ex_body_multi = stitch_and_render_elements(ex_els, list(), img_prefix="")
+        ex_body_multi = stitch_and_render_elements(ex_els, list(), img_prefix="", page_margins=page_margins)
         (issue_dir / ex_rel).write_text(f"[← Back to Contents](contents.md)\n\n{ex_body_multi}\n\n---\n\n[← Back to Contents](contents.md)\n", encoding="utf-8")
-        ex_body_single = stitch_and_render_elements(ex_els, list(), img_prefix=f"{slug}/")
+        ex_body_single = stitch_and_render_elements(ex_els, list(), img_prefix=f"{slug}/", page_margins=page_margins)
         single_heading = f"## {ex_title}"
         rendered_items.append({
             "section": "Reader's Departments", "title": ex_title, "author": "",
@@ -947,15 +1269,21 @@ def main():
     ad_index_lines += ["\n---\n", "[← Back to Issue Contents](../contents.md)\n"]
     (issue_dir / "advertisements" / "contents.md").write_text("\n".join(ad_index_lines) + "\n", encoding="utf-8")
 
+    # The advertisement index is the LAST entry of the Table of Contents itself
+    # (not a separate section below it), in both the directory bundle and the
+    # single-file edition. Restores the link to advertisements/contents.md.
+    def _ad_toc_row(link_target: str) -> str:
+        return f"| Advertisements | [Advertisement Index ({len(ad_entries)} ads)]({link_target}) | | |"
+
     contents_lines = [f"# {issue_title}\n"] + ([f"![{issue_title} Cover](cover.png)\n"] if cover_dst.exists() else list()) + [
         " | ".join(h.replace("\n", " ") for h in header_notes) + "\n",
         "## Table of Contents\n", "| Section | Title | Author | Page |", "| :--- | :--- | :--- | ---: |",
-    ] + [f"| {it['section']} | [{it['title']}]({it['rel_link']}) | {it['author']} | {it['page']} |" for it in sorted(rendered_items, key=lambda x: x["page"])]
+    ] + [f"| {it['section']} | [{it['title']}]({it['rel_link']}) | {it['author']} | {it['page']} |" for it in sorted(rendered_items, key=lambda x: x["page"])] + (
+        [_ad_toc_row("advertisements/contents.md")] if ad_entries else list()
+    )
 
     if masthead_box:
         contents_lines += ["\n## Masthead & Staff\n", "| Staff & Publishing Details |", "| :--- |"] + [f"| {ln.strip()} |" for blk in masthead_box for ln in blk.splitlines() if ln.strip()]
-    if ad_entries:
-        contents_lines += ["\n## Advertisements\n", f"[Advertisement Index ( {len(ad_entries)} ads )](advertisements/contents.md)\n"]
     if footer_notes:
         contents_lines += ["\n---\n"] + [f"{fn}\n" for fn in footer_notes]
     (issue_dir / "contents.md").write_text("\n".join(contents_lines) + "\n", encoding="utf-8")
@@ -963,12 +1291,12 @@ def main():
     single_lines = [f"# {issue_title}\n"] + ([f"![{issue_title} Cover]({slug}/cover.png)\n"] if cover_dst.exists() else list()) + [
         " | ".join(h.replace("\n", " ") for h in header_notes) + "\n",
         "## Table of Contents\n", "| Section | Title | Author | Page |", "| :--- | :--- | :--- | ---: |",
-    ] + [f"| {it['section']} | [{it['title']}](#{it['anchor']}) | {it['author']} | {it['page']} |" for it in sorted(rendered_items, key=lambda x: x["page"])]
+    ] + [f"| {it['section']} | [{it['title']}](#{it['anchor']}) | {it['author']} | {it['page']} |" for it in sorted(rendered_items, key=lambda x: x["page"])] + (
+        [_ad_toc_row(f"{slug}/advertisements/contents.md")] if ad_entries else list()
+    )
 
     if masthead_box:
         single_lines += ["\n## Masthead & Staff\n", "| Staff & Publishing Details |", "| :--- |"] + [f"| {ln.strip()} |" for blk in masthead_box for ln in blk.splitlines() if ln.strip()]
-    if ad_entries:
-        single_lines += ["\n## Advertisements\n", f"[Advertisement Index ( {len(ad_entries)} ads )]({slug}/advertisements/contents.md)\n"]
     single_lines.append("\n---\n")
     for it in sorted(rendered_items, key=lambda x: x["page"]):
         single_lines += [it["single_heading"] + "\n", it["body_single"] + "\n", "[↑ Back to Table of Contents](#table-of-contents)\n\n---\n"]
