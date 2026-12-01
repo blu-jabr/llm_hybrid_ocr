@@ -142,35 +142,44 @@ def repair_hyphens(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Paragraph separation: layout indentation ONLY.
+# Paragraph separation: layout geometry ONLY (no quote/punctuation heuristics).
 #
-# All quote-character heuristics are gone. A paragraph break is decided by one
-# geometric rule, applied in stitch_and_render_elements() while walking the
-# per-page text elements in reading order (bbox_1000 ymin order):
+# The real Analog VLM output and the synthetic test fixture use TWO different
+# element granularities, and the paragraph boundary rule adapts to each based
+# on the PREVIOUS body element's height (a single geometric property of the
+# last element we emitted, not the current one):
 #
-#     column_margins = per-column left margins of the page's body text
-#                     (see page_column_margins; a two-column page has two)
-#     col_margin    = the margin of the column this element's xmin falls into
-#     new paragraph iff (xmin - col_margin) > PARA_INDENT_THRESHOLD
-#     otherwise     merge into the current paragraph with a single space
+#   LINE-LEVEL elements (height <= MULTI_LINE_HEIGHT, ~one line each): the
+#     synthetic fixture. A new paragraph starts at an INDENTED line (xmin more
+#     than PARA_INDENT_THRESHOLD right of its column's margin); an at-margin
+#     line continues the current paragraph (including the cross-column and
+#     cross-page wrap, which lands at the new column's margin).
 #
-# Per-column margins are essential: on a two-column page a single page-wide
-# margin would force every column-2 line to start a new paragraph (its xmin
-# is ~400 units right of column 1's margin), breaking column-to-column
-# continuation of the last paragraph. Using each element's own column margin
-# means a column-2 line at the column-2 margin continues the previous
-# paragraph, and only an INDENTED column-2 line (a real new paragraph) breaks.
+#   MULTI-LINE / paragraph-level elements (height > MULTI_LINE_HEIGHT, a whole
+#     paragraph per element): the real Analog data. The VLM only ever splits a
+#     paragraph across elements at a column/page boundary, so two such elements
+#     in the SAME column are SEPARATE paragraphs (always break) UNLESS the
+#     transition is a column/page wrap, which is detected by a large vertical
+#     gap (the text wraps to the top of the next column: ymin jumps up by
+#     hundreds of units) OR a column change (xmin jumps across the gutter).
 #
-# Because the rule is per-line geometric, the cross-page case falls out for
-# free: the first line of a page that sits at that page's (first) column
-# margin is a continuation of the previous page's last paragraph, and merges
-# into it. The intra-page column-1-to-column-2 continuation is handled the
-# same way, via the column-2 element's own column margin.
+# Because the rule is per-element geometric, both the cross-page and the
+# intra-page column-1-to-column-2 wrap fall out of the column-change / large-
+# vgap test: the wrapped element's xmin is in a different column and its ymin
+# is far above the previous element's ymax, so it merges into the open
+# paragraph instead of breaking.
 # ---------------------------------------------------------------------------
 PARA_INDENT_THRESHOLD = 30  # ~2 ems in the 1000x1000 normalized bbox space
 COLUMN_GAP_THRESHOLD = 200  # min gap between distinct body xmins that signals
                              # a new text column on a multi-column page; the
                              # page-text gutter in this magazine is ~400 units
+LINE_HEIGHT = 26            # one text line, in 1000-space normalized bbox units
+MULTI_LINE_HEIGHT = 40      # an element taller than this (>~1.5 lines) is a
+                            # multi-line / paragraph-level VLM element (the real
+                            # Analog data: one element PER PARAGRAPH). Shorter
+                            # elements are line-level (the synthetic fixture:
+                            # one element PER LINE). The paragraph boundary rule
+                            # differs between the two regimes (see below).
 
 
 # ---------------------------------------------------------------------------
@@ -916,13 +925,15 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
     page_column_margins / column_margin_for): an element whose xmin is more
     than PARA_INDENT_THRESHOLD right of ITS OWN COLUMN's left margin starts a
     new paragraph; otherwise it merges into the current paragraph with a
-    single space. No quote-character heuristics anywhere. Per-column margins
-    are what let a paragraph that continues from the bottom of column 1 to
-    the top of column 2 (same page) stay one paragraph: the column-2 line sits
-    at the column-2 margin, so it merges rather than breaking. The open
-    paragraph also runs across page boundaries, so the first line of a page
-    at that page's first column margin continues the previous page's last
-    paragraph.
+    single space. No quote-character heuristics anywhere. The rule adapts to
+    the VLM's element granularity (see MULTI_LINE_HEIGHT): line-level elements
+    (the synthetic fixture) use the indent rule across element boundaries,
+    while multi-line paragraph-level elements (the real Analog data) break at
+    every same-column element boundary and only merge across a column/page
+    wrap (large vertical gap or column change). Per-column margins are what
+    let a paragraph that continues from the bottom of column 1 to the top of
+    column 2 (same page) stay one paragraph in the line-level regime. The open
+    paragraph also runs across page boundaries in both regimes.
     """
     skip_roles = {"running_header", "running_footer", "page_number", "masthead", "continuation_marker", "advertisement"}
     out_blocks = list()
@@ -930,6 +941,10 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
     pending_images = list()
     para_buf = None  # text of the currently open paragraph (None = none open)
     margins = page_margins or dict()
+    # Geometry of the last body element we emitted, for the multi-line element
+    # boundary rule (see the module-level comment). None until the first body
+    # element is seen.
+    prev_body_geom = None  # (page_num, xmin, ymin, ymax, height) or None
 
     def flush_paragraph():
         nonlocal para_buf
@@ -1005,34 +1020,78 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
 
         bbox = el.get("bbox_1000") or list()
         xmin = bbox[1] if len(bbox) == 4 else 0
+        ymin = bbox[0] if len(bbox) == 4 else 0
+        ymax = bbox[2] if len(bbox) == 4 else 0
+        height = (ymax - ymin) if len(bbox) == 4 else 0
+        pno = el.get("_page_num", 0)
         # page_margins[page] is a list of per-column left margins; pick the one
         # for this element's column so a column-2 line is compared to the
         # column-2 margin, not the page-wide (column-1) margin.
-        col_margins = margins.get(el.get("_page_num", 0)) or list()
+        col_margins = margins.get(pno) or list()
         margin = column_margin_for(col_margins, xmin) if col_margins else None
 
-        # An element may carry several VLM-marked chunks (blank-line separated);
-        # each chunk after the first starts a new paragraph. Only the element's
-        # own xmin decides merge-vs-break for its first chunk.
+        # Decide whether THIS element's first chunk merges into the open
+        # paragraph (continuation) or starts a new paragraph. The rule depends
+        # on the PREVIOUS body element's granularity:
+        #
+        # - Multi-line previous element (paragraph-level VLM output, the real
+        #   Analog data): the VLM only splits a paragraph across elements at a
+        #   column/page boundary, so a same-column boundary is a real paragraph
+        #   break -> ALWAYS start new, UNLESS this element is the wrapped
+        #   continuation (large vertical gap, or a column change, or a page
+        #   change). No punctuation heuristic; pure geometry.
+        # - Line-level previous element (the synthetic fixture, one line per
+        #   element): the indentation rule applies across element boundaries:
+        #   an indented line starts a new paragraph, an at-margin line
+        #   continues (including the cross-column / cross-page wrap, which
+        #   lands at the new column's margin).
+        is_multi_line_prev = (
+            prev_body_geom is not None and prev_body_geom[4] > MULTI_LINE_HEIGHT
+        )
+        if is_multi_line_prev:
+            prev_pno, prev_xmin, prev_ymin, prev_ymax, _ = prev_body_geom
+            column_change = abs(xmin - prev_xmin) > COLUMN_GAP_THRESHOLD
+            page_change = pno != prev_pno
+            # A wrapped continuation's ymin is far above the previous element's
+            # ymax (the text wraps to the top of the next column/page). The
+            # page's text band is ~900 units tall; a wrap jumps up by hundreds.
+            # A small/negative vgap (consecutive lines/elements in the same
+            # column) is NOT a wrap.
+            large_vgap = (ymin - prev_ymax) > LINE_HEIGHT * 2
+            first_chunk_continues = (
+                para_buf is not None and (column_change or page_change or large_vgap)
+            )
+        else:
+            first_chunk_continues = (
+                para_buf is not None
+                and margin is not None
+                and (xmin - margin) <= PARA_INDENT_THRESHOLD
+            )
+
+        # An element may carry several VLM-marked chunks (blank-line
+        # separated); each chunk after the first starts a new paragraph. The
+        # element-boundary decision above only governs the FIRST chunk.
         chunks = [c for c in txt.split("\n\n") if c.strip()]
         for ci, chunk in enumerate(chunks):
             chunk = re.sub(r"\s+", " ", chunk).strip()
             if not chunk:
                 continue
-            starts_new = (
-                ci > 0
-                or para_buf is None
-                or margin is None
-                or (xmin - margin) > PARA_INDENT_THRESHOLD
-            )
+            starts_new = ci > 0 or not first_chunk_continues
             if starts_new:
                 flush_paragraph()
                 flush_images()
                 para_buf = chunk
             else:
-                # Continuation line (or first line of a page at the left margin):
-                # merge into the current paragraph with a single space.
+                # Continuation: the wrapped tail of the previous paragraph
+                # (multi-line regime: column/page wrap) or the next at-margin
+                # line (line-level regime). Merge with a single space.
                 para_buf = f"{para_buf} {chunk}"
+
+        # Record this element's geometry for the NEXT element's boundary test.
+        # Only body elements participate; non-body roles flush the paragraph
+        # above, so prev_body_geom for the next body element should reflect the
+        # most recent BODY element, not an intervening title/heading.
+        prev_body_geom = (pno, xmin, ymin, ymax, height)
 
     flush_paragraph()
     flush_images()
