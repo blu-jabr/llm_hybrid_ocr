@@ -1,0 +1,369 @@
+
+../devel/assemble_issue.py .
+[indent] recovered paragraph boundaries via first-line indent on 72/196 pages (tesseract + opencv).
+Normalized 196 pages -> /home/jabr/m/llm_hybrid_ocr/work/normalized/
+Built directory tree -> /home/jabr/m/llm_hybrid_ocr/work/Analog.1985-01/
+Built single Markdown -> /home/jabr/m/llm_hybrid_ocr/work/Analog.1985-01.md
+
+----
+
+page 18
+
+```
+Nevis nodded. “Fat Noah,” he said. “That would be a lot of fun, I’m damn sure. I might mention that his ship is kept constantly in weightlessness. Gravity would kill the old degenerate. Not that it matters.
+
+Wackerfuss isn’t especially bloodthirsty, that’s so. Fifty-fifty chance he wouldn’t kill us. He is, however, as greedy and as shrewd as they come. At the very least, he’d find a way to get a full share. At worst, he’d get it all. And his ship has a crew of twenty. All women. Have you ever asked your niece about the precise nature of her duties?”
+```
+
+text in magazine shows this as a single paragraph
+```
+Nevis nodded. “Fat Noah,” he said. “That would be a lot of fun, I’m damn sure. I might mention that his ship is kept constantly in weightlessness. Gravity would kill the old degenerate. Not that it matters. Wackerfuss isn’t especially bloodthirsty, that’s so. Fifty-fifty chance he wouldn’t kill us. He is, however, as greedy and as shrewd as they come. At the very least, he’d find a way to get a full share. At worst, he’d get it all. And his ship has a crew of twenty. All women. Have you ever asked your niece about the precise nature of her duties?”
+```
+
+page 25
+```
+‘Compartment sixteen is packed with plastic reproductions of Cooglish orgy-masks, which I was unfortunately unable to sell on ShanDellor, a situation I lay entirely at the door of Noah Wackerfuss, who undercut my price and deprived me of my small hope of profit. In compartment twelve I store certain personal effects, miscellaneous equipment, collectibles, and bric-a-brac. The rest of the ship is quite empty, madam.’’ ‘‘Excellent!’’ said Celise Waan. ‘‘In that case, we will convert the smaller compartments into private rooms for each of us. It should be a simple matter to move our bedding.
+```
+
+text in magazine shows this is two paragraphs
+```
+‘Compartment sixteen is packed with plastic reproductions of Cooglish orgy-masks, which I was unfortunately unable to sell on ShanDellor, a situation I lay entirely at the door of Noah Wackerfuss, who undercut my price and deprived me of my small hope of profit. In compartment twelve I store certain personal effects, miscellaneous equipment, collectibles, and bric-a-brac. The rest of the ship is quite empty, madam.’’
+
+‘‘Excellent!’’ said Celise Waan. ‘‘In that case, we will convert the smaller compartments into private rooms for each of us. It should be a simple matter to move our bedding.
+```
+
+```
+‘As you wish,’’ said Tuf. ‘‘Will you be wanting to rent a pressure suit?’’ ‘‘What?
+```
+
+text in magazine shows this is two paragraphs
+```
+‘As you wish,’’ said Tuf. ‘‘Will you be wanting to rent a pressure suit?’’
+
+‘‘What?
+```
+
+pages 26+28
+
+```
+Haviland Tuf stroked Mushroom’s long gray fur, but his eyes never left Rica Dawnstar’s face. ‘‘Curiosity is my great vice. I fear you have seen through
+
+to the heart of me, and now you seek
+
+to exploit my weakness.”
+
+“Curiosity killed the cat,” said Rica
+
+Dawnstar.
+```
+
+should be
+```
+```
+Haviland Tuf stroked Mushroom’s long gray fur, but his eyes never left Rica Dawnstar’s face. ‘‘Curiosity is my great vice. I fear you have seen through to the heart of me, and now you seek to exploit my weakness.”
+
+“Curiosity killed the cat,” said Rica Dawnstar.
+```
+
+page 28
+```
+“But satisfaction brought him back,”
+
+Rica finished. “Lion knows this is
+
+something huge. And hugely dangerous. To get what they want out of this,
+
+they needed Nevis, or somebody like
+
+Nevis. They have a nice four-way split
+
+set up, but Kaj has the kind of reputation
+
+makes you wonder if he’ll settle for a
+
+fourth. I’m here to see that he does.”
+
+She shrugged, and patted her needler in
+
+its shoulder holster. “Besides, I’m insurance against any other complications
+
+that might arise.”
+```
+
+should be
+
+```
+“But satisfaction brought him back,” Rica finished. “Lion knows this is something huge. And hugely dangerous. To get what they want out of this, they needed Nevis, or somebody like Nevis. They have a nice four-way split set up, but Kaj has the kind of reputation makes you wonder if he’ll settle for a fourth. I’m here to see that he does.” She shrugged, and patted her needler in its shoulder holster. “Besides, I’m insurance against any other complications
+that might arise.”
+```
+
+```
+“Might I point out that you yourself
+
+constitute an additional complication?”
+
+She smiled icily. “Just don’t point
+
+it out to Lion,” she said, rising, stretching. “You think about it, Tuf. The way
+
+I see it, Nevis has underestimated you.
+
+Don’t you go underestimating him. Or
+
+me. Never, never, never underestimate
+
+me. The time may come when you’ll
+
+wish you had an ally. And it may come
+
+sooner than you’d like.”
+```
+
+should be
+```
+“Might I point out that you yourself constitute an additional complication?”
+
+She smiled icily. “Just don’t point it out to Lion,” she said, rising, stretching. “You think about it, Tuf. The way I see it, Nevis has underestimated you.  Don’t you go underestimating him. Or me. Never, never, never underestimate me. The time may come when you’ll wish you had an ally. And it may come sooner than you’d like.”
+```
+
+```
+Three days shy of arrival, Celise
+
+Waan was complaining again over dinner. Tuf had served a spiced vegetable
+
+brouhaha in the manner of Halagreen;
+
+a piquant dish, but for the fact that this
+
+was the sixth such serving on the voyage. The anthropologist shoved the vegetables around on her plate, made a
+
+face, and said, “Why can’t we have
+
+some real food?”
+```
+
+should be
+```
+Three days shy of arrival, Celise Waan was complaining again over dinner. Tuf had served a spiced vegetable brouhaha in the manner of Halagreen; a piquant dish, but for the fact that this was the sixth such serving on the voyage. The anthropologist shoved the vegetables around on her plate, made a face, and said, “Why can’t we have some real food?”
+```
+
+```
+Tuf paused, speared a fat mushroom
+
+deftly with his fork, lifted it in front of
+
+his face. He regarded it in silence for
+
+a moment, shifted the angle of his head
+
+and regarded it from another angle,
+
+turned it around and regarded that aspect
+
+of it, and finally prodded it lightly with
+
+his finger. “I fail to grasp the nature of
+
+your complaint, madam,” he said at
+
+last. “This mushroom, at least, seems
+
+real enough to my own poor senses.
+
+True, it is but a small sample of the
+
+whole. Perhaps the rest of the brouhaha
+
+is illusory. Yet I think not.”
+```
+
+should be
+```
+Tuf paused, speared a fat mushroom deftly with his fork, lifted it in front of his face. He regarded it in silence for a moment, shifted the angle of his head and regarded it from another angle, turned it around and regarded that aspect of it, and finally prodded it lightly with his finger. “I fail to grasp the nature of your complaint, madam,” he said at last. “This mushroom, at least, seems real enough to my own poor senses.  True, it is but a small sample of the whole. Perhaps the rest of the brouhaha is illusory. Yet I think not.”
+```
+
+```
+“You know what I meant,” Celise
+
+Waan said in a shrill tone. “I want
+
+meat.”
+
+“Indeed,” said Haviland Tuf. “I
+
+myself want wealth beyond measure.
+
+Such fantasies are easily dreamed, and
+
+less easily made real.”
+
+“I’m tired of all these puling vegetables!” Celise Waan screeched. “Are
+
+you telling me that there is not a bit of
+
+meat to be had on this entire puling
+
+ship?”
+
+Tuf made a steeple of his fingers.
+
+“It was not my intent to convey such
+
+misinformation, certainly,” he said.
+
+“I am not an eater of flesh myself, but
+
+there is some small poor quantity of
+
+meat aboard the Cornucopia of Excel-
+
+lent Goods at Low Prices. This I freely
+
+admit.”
+```
+
+should be
+```
+“You know what I meant,” Celise Waan said in a shrill tone. “I want meat.”
+
+“Indeed,” said Haviland Tuf. “I myself want wealth beyond measure.  Such fantasies are easily dreamed, and less easily made real.”
+
+“I’m tired of all these puling vegetables!” Celise Waan screeched. “Are you telling me that there is not a bit of meat to be had on this entire puling ship?”
+
+Tuf made a steeple of his fingers.  “It was not my intent to convey such misinformation, certainly,” he said.  “I am not an eater of flesh myself, but there is some small poor quantity of meat aboard the Cornucopia of Excellent Goods at Low Prices. This I freely admit.”
+```
+
+```
+A look of furious satisfaction crossed
+
+Celise Waan’s face. She glanced at each
+
+of the other diners in turn. Rica Dawn-star was trying to suppress a grin; Kaj
+
+Nevis was not even trying; Jefri Lion
+
+was looking fretful. “You see,” she
+
+told them, “I told you he was keeping
+
+the good food for himself.” With all
+
+deliberation, she picked up her plate and spun it across the room. It rang off a metal bulkhead and dumped its load of spiced brouhaha on Rica Dawnstar’s unmade bed. Rica smiled sweetly. “We just swapped bunks, Waan,” she said.
+```
+
+should be
+```
+A look of furious satisfaction crossed Celise Waan’s face. She glanced at each of the other diners in turn. Rica Dawn-star was trying to suppress a grin; Kaj Nevis was not even trying; Jefri Lion was looking fretful. “You see,” she told them, “I told you he was keeping the good food for himself.” With all deliberation, she picked up her plate and spun it across the room. It rang off a metal bulkhead and dumped its load of spiced brouhaha on Rica Dawnstar’s unmade bed. Rica smiled sweetly. “We just swapped bunks, Waan,” she said.
+```
+
+```
+‘‘I fear
+
+you are correct,’’ said Haviland Tuf. ‘‘The question must be asked: if the computer is programmed to play recorded messages at incoming ships, what else might it be programmed to do?
+```
+
+should be
+```
+‘‘I fear you are correct,’’ said Haviland Tuf. ‘‘The question must be asked: if the computer is programmed to play recorded messages at incoming ships, what else might it be programmed to do?
+```
+
+```
+Celise
+
+Waan began to make a noise: a high, thin, hysterical wailing that went on and on. She was still sprawled on the deck. Kaj Nevis turned on her. ‘‘Shut up, you damned cow!’’ he snapped, and he kicked her. Her wail turned into blubbering. ‘‘We’re dead meat sitting here like this,’’ Nevis said loudly. ‘‘The next shot will blow us to pieces. Damn it, Tuf, move this thing!
+```
+
+should be
+```
+Celise Waan began to make a noise: a high, thin, hysterical wailing that went on and on. She was still sprawled on the deck. Kaj Nevis turned on her. ‘‘Shut up, you damned cow!’’ he snapped, and he kicked her. Her wail turned into blubbering. ‘‘We’re dead meat sitting here like this,’’ Nevis said loudly. ‘‘The next shot will blow us to pieces. Damn it, Tuf, move this thing!
+```
+
+```
+‘Sir,’’ said Haviland Tuf, ‘‘I do not like to be touched. Unhand me.’’ He turned back and blinked in surprise. Kaj Nevis had produced a vibroknife. The slender, humming blade, which could slice through solid steel, was a blur of motion less than a centimeter from Tuf’s nose. “A good plan,” Kaj Nevis said, “but let’s make one little change. I’ll wear the supersuit, and go with Anittas and little Rica. You stay here and die.” “I do not approve of this substitution,” said Haviland Tuf. “I am chagrined that you too would truckle to unfounded suspicion of my motives. I assure you, as I have assured Celise Waan, that thought of treachery has never crossed my mind.” “Funny,” said Kaj Nevis. “It crossed my mind. Seemed like a damn fine idea, too.” Haviland Tuf assumed a look of wounded dignity. “Your base plans are undone, sir,” he announced. “Anittas and Rica Dawnstar have come up behind you. It is well known that Rica Dawn-star was hired to forestall just such behavior from you. I advise you to surrender now. It will go easier on you.”
+```
+
+should be
+```
+‘Sir,’’ said Haviland Tuf, ‘‘I do not like to be touched. Unhand me.’’ He turned back and blinked in surprise. Kaj Nevis had produced a vibroknife. The slender, humming blade, which could slice through solid steel, was a blur of motion less than a centimeter from Tuf’s nose.
+
+“A good plan,” Kaj Nevis said, “but let’s make one little change. I’ll wear the supersuit, and go with Anittas and little Rica. You stay here and die.”
+
+“I do not approve of this substitution,” said Haviland Tuf. “I am chagrined that you too would truckle to unfounded suspicion of my motives. I assure you, as I have assured Celise Waan, that thought of treachery has never crossed my mind.”
+
+“Funny,” said Kaj Nevis. “It crossed my mind. Seemed like a damn fine idea, too.”
+
+Haviland Tuf assumed a look of wounded dignity. “Your base plans are undone, sir,” he announced. “Anittas and Rica Dawnstar have come up behind you. It is well known that Rica Dawn-star was hired to forestall just such behavior from you. I advise you to surrender now. It will go easier on you.”
+```
+
+Kaj Nevis grinned. Rica had her helmet cradled under her arm. She observed the tableau, shook her pretty head slightly, and sighed. “You should have taken my offer, Tuf. I told you the time would come when you’d be sorry you didn’t have an ally.” She donned the helmet, sealed it, scooped up an airjet. “Let’s go, Nevis.” Comprehension finally dawned on the broad face of Celise Waan. To her credit, this time she did not succumb to hysteria. She looked about for a weapon, found nothing obvious, and finally grabbed Mushroom, who was standing nearby and watching events with curiosity. “You, you, YOU!” she shouted, heaving the cat across the room. Kaj Nevis ducked. Mushroom yowled mightily and bounced off Anittas. “Kindly cease flinging about my cats,” Haviland Tuf said. Nevis, recovering quickly, brandished the vibroknife at Tuf in a most unpleasant fashion, and Tuf backed slowly away. Nevis paused long enough to scoop up Tuf’s discarded pressure suit and slice it deftly into a dozen long silver-blue ribbons. Then, carefully, he climbed into the Unquin battlesuit. Rica Dawn-star sealed it up after him. It took Nevis some time to figure out the alien control systems, but after about five minutes the bulging faceplate began to glow a baleful blood red, and the heavy upper limbs moved ponderously. He switched to the lower, pincered arms experimentally while Anittas opened the inner door of the lock. Kaj Nevis lumbered in, clacking his pincers, followed by the cybertech and, lastly, Rica Dawnstar. “Sorry, folks,” she announced as the door was sliding shut. “It’s nothing personal. Just arithmetic.” “Indeed,” said Haviland Tuf. “Subtraction.” Haviland Tuf sat in his command chair, enthroned in darkness, watching the flickering instrumentation before him. Mushroom, his dignity much offended, had settled in Tuf’s lap and was graciously allowing himself to be soothed. “The Ark is not firing on our erstwhile compatriots,” he told Jefri Lion and Celise Waan. “This is all my fault,” Jefri Lion was saying. “No,” said Celise Waan, “It’s his fault.” She jerked a fat thumb toward Tuf.
+```
+
+should be
+```
+Kaj Nevis grinned.
+
+Rica had her helmet cradled under her arm. She observed the tableau, shook her pretty head slightly, and sighed. “You should have taken my offer, Tuf. I told you the time would come when you’d be sorry you didn’t have an ally.” She donned the helmet, sealed it, scooped up an airjet. “Let’s go, Nevis.”
+
+Comprehension finally dawned on the broad face of Celise Waan. To her credit, this time she did not succumb to hysteria. She looked about for a weapon, found nothing obvious, and finally grabbed Mushroom, who was standing nearby and watching events with curiosity. “You, you, YOU!” she shouted, heaving the cat across the room. Kaj Nevis ducked. Mushroom yowled mightily and bounced off Anittas.
+
+“Kindly cease flinging about my cats,” Haviland Tuf said. Nevis, recovering quickly, brandished the vibroknife at Tuf in a most unpleasant fashion, and Tuf backed slowly away. Nevis paused long enough to scoop up Tuf’s discarded pressure suit and slice it deftly into a dozen long silver-blue ribbons. Then, carefully, he climbed into the Unquin battlesuit. Rica Dawn-star sealed it up after him. It took Nevis some time to figure out the alien control systems, but after about five minutes the bulging faceplate began to glow a baleful blood red, and the heavy upper limbs moved ponderously. He switched to the lower, pincered arms experimentally while Anittas opened the inner door of the lock. Kaj Nevis lumbered in, clacking his pincers, followed by the cybertech and, lastly, Rica Dawnstar. “Sorry, folks,” she announced as the door was sliding shut. “It’s nothing personal. Just arithmetic.”
+
+“Indeed,” said Haviland Tuf. “Subtraction.”
+
+Haviland Tuf sat in his command chair, enthroned in darkness, watching the flickering instrumentation before him. Mushroom, his dignity much offended, had settled in Tuf’s lap and was graciously allowing himself to be soothed. “The Ark is not firing on our erstwhile compatriots,” he told Jefri Lion and Celise Waan.
+
+“This is all my fault,” Jefri Lion was saying. “No,” said Celise Waan, “It’s his fault.”
+
+She jerked a fat thumb toward Tuf.
+```
+
+```
+“Will that be safe?” asked Anittas.
+
+“I am unsure.”
+```
+
+should be
+```
+“Will that be safe?” asked Anittas.  “I am unsure.”
+```
+
+```
+Lion was flashing a hand-torch over the room in swift, excited arcs, exclaiming at the stockpile of laser rifles, projectile weapons, screechguns, and light-grenades. Celise Waan was complaining that she had no familiarity with weapons, and didn’t think she could kill anybody anyway, she was a scientist
+
+[illustration]
+
+and not soldier, after all, she thought all this was barbaric.
+```
+
+should be
+```
+Lion was flashing a hand-torch over the room in swift, excited arcs, exclaiming at the stockpile of laser rifles, projectile weapons, screechguns, and light-grenades. Celise Waan was complaining that she had no familiarity with weapons, and didn’t think she could kill anybody anyway, she was a scientist and not soldier, after all, she thought all this was barbaric.
+```
+
+missing from Analog.1985-01.md: `CONCLUDED IN NEXT ISSUE`
+
+----
+
+story "The Plague Star" ends here
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

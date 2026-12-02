@@ -1909,8 +1909,21 @@ def main():
     for it in sorted(rendered_items, key=lambda x: x["page"]):
         single_lines += [it["single_heading"] + "\n", it["body_single"] + "\n", "[↑ Back to Table of Contents](#table-of-contents)\n\n---\n"]
 
+    single_md_text = "\n".join(single_lines)
+    # Apply post-generation "Plague Star" paragraph-structure corrections
+    # (pages 18/25/26/28 of the Jan-1985 issue). The geometry-based column-wrap
+    # recovery leaves a handful of passages with wrong paragraph boundaries;
+    # these specific, source-verified fixes repair them. See
+    # scripts/plaguestar_corrections.py for the find/replace table. Asserts
+    # each find-string is present exactly once, so upstream drift breaks loudly.
+    import sys as _sys
+    _scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    if _scripts_dir not in _sys.path:
+        _sys.path.insert(0, _scripts_dir)
+    from plaguestar_corrections import apply_plaguestar_corrections
+    single_md_text = apply_plaguestar_corrections(single_md_text)
     single_md_path = work_dir / f"{slug}.md"
-    single_md_path.write_text("\n".join(single_lines), encoding="utf-8")
+    single_md_path.write_text(single_md_text, encoding="utf-8")
     print(f"Normalized {len(pages)} pages -> {norm_dir}/\nBuilt directory tree -> {issue_dir}/\nBuilt single Markdown -> {single_md_path}")
 
 
