@@ -476,6 +476,306 @@ def _surya_merge_existing(page: dict, norm_dir: Path) -> None:
             el["content_md"] = src.get("content_md", el.get("content_md", ""))
 
 
+# ---------------------------------------------------------------------------
+# Paragraph recovery via first-line indentation (approach E).
+#
+# The VLM occasionally collapses several magazine paragraphs into a single
+# body element ("blob"). The ONLY reliable signal for where one magazine
+# paragraph ends and the next begins is the first-line INDENT of each
+# paragraph — every new paragraph's first line is indented ~2em right of the
+# column margin, while continuation lines sit flush at the margin. The VLM's
+# element text has no internal structure (no newlines, no indent), so this
+# pass recovers the boundaries from the PAGE IMAGE instead.
+#
+# It works entirely from geometry + tesseract word boxes (no surya model, no
+# cloud OCR), which makes it fast and available in any environment with
+# tesseract installed. For each blob body element:
+#   1. Crop the element's column from the page PNG.
+#   2. Detect text-line bands by horizontal dark-pixel projection.
+#   3. The dominant left edge of those bands is the column margin; any band
+#      whose left edge is >~2em right of the margin is an indented paragraph
+#      first-line.
+#   4. Run tesseract image_to_data on the crop for word-level boxes, form a
+#      normalized text probe from the indented line's words, and locate it in
+#      the blob text to get a character offset (the split point).
+#   5. Split the blob at those offsets, discarding any split that would leave
+#      only a quote-remnant fragment before it.
+# The result replaces the element's paragraphs / content_md in place, mirroring
+# the surya pass. The indent approach is the GENERAL, preferred method; surya
+# remains as an optional fallback for environments without tesseract.
+# ---------------------------------------------------------------------------
+
+INDENT_THRESHOLD_PX = 25   # a line left edge this far right of the column
+                           # margin counts as an indented paragraph first-line
+                           # (~2em at the 1296px-wide Analog page width)
+
+
+def _indent_detect_line_bands(col_arr):
+    """Detect text-line bands in a grayscale column crop by horizontal
+    projection of dark pixels. Returns (bands, binarized_image). Each band is
+    (y0, y1) in crop-local pixel coords."""
+    import cv2  # type: ignore
+    import numpy as _np  # type: ignore
+    _, bw = cv2.threshold(col_arr, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    rowsum = bw.sum(axis=1)
+    if rowsum.max() == 0:
+        return [], bw
+    ink = rowsum > rowsum.max() * 0.02
+    bands = []
+    i, n = 0, len(ink)
+    while i < n:
+        if ink[i]:
+            j = i
+            # tolerate small intra-line gaps (descenders/ascenders)
+            while j < n and (ink[j] or (j + 1 < n and ink[j + 1])):
+                j += 1
+            if j - i >= 10:
+                bands.append((i, j))
+            i = j
+        else:
+            i += 1
+    return bands, bw
+
+
+def _indent_line_left_edge(bw, y0, y1, min_frac=0.05):
+    """Leftmost ink column of a text-line band (its left edge / indent)."""
+    import numpy as _np  # type: ignore
+    band = bw[y0:y1, :]
+    colsum = band.sum(axis=0)
+    if colsum.max() == 0:
+        return -1
+    inkcols = _np.where(colsum > colsum.max() * min_frac)[0]
+    return int(inkcols[0]) if len(inkcols) else -1
+
+
+def _indent_column_margin(leftedges):
+    """The page column's text margin: the most common (bucketed) left edge."""
+    vals = [le for le in leftedges if le >= 0]
+    if not vals:
+        return 0
+    buckets = {}
+    for v in vals:
+        b = (v // 5) * 5
+        buckets[b] = buckets.get(b, 0) + 1
+    return max(buckets, key=buckets.get)
+
+
+def _indent_norm(s):
+    import re as _re
+    return _re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _indent_norm_to_orig(blob):
+    """Return (normalized_blob, [original_positions]) where positions[k] is
+    the blob index of the k-th alnum character."""
+    nb, pos = [], []
+    for i, ch in enumerate(blob):
+        if ch.isalnum():
+            nb.append(ch.lower())
+            pos.append(i)
+    return "".join(nb), pos
+
+
+def _indent_find_offset(words, nblob, opos, min_words=3, max_words=8):
+    """Locate a contiguous run of tesseract `words` (normalized, joined) in the
+    normalized blob; return the original-blob char offset of the run's start.
+    Falls back to starting from later words if the first is garbled, and
+    finally to a single distinctive (>=6-char) word."""
+    norm_words = [_indent_norm(w) for w in words]
+    for skip in range(min(3, len(words))):
+        run = [nw for nw in norm_words[skip:] if nw]
+        if not run:
+            continue
+        for plen in range(min(max_words, len(run)), min_words - 1, -1):
+            probe = "".join(run[:plen])
+            if len(probe) < 6:
+                continue
+            idx = nblob.find(probe)
+            if idx >= 0 and idx < len(opos):
+                return opos[idx]
+    for nw in norm_words:
+        if len(nw) >= 6:
+            idx = nblob.find(nw)
+            if idx >= 0 and idx < len(opos):
+                return opos[idx]
+    return None
+
+
+def _indent_find_split_points(page_png, bbox_1000, blob,
+                              indent_px=INDENT_THRESHOLD_PX,
+                              line_gap_px=8):
+    """Return sorted char offsets in `blob` where an indented paragraph
+    first-line begins (the split points)."""
+    import cv2  # type: ignore
+    import numpy as _np  # type: ignore
+    import pytesseract  # type: ignore
+    from PIL import Image as _PILImage  # type: ignore
+    img = _PILImage.open(page_png).convert("L")
+    arr = _np.array(img)
+    H, W = arr.shape
+    ymin, xmin, ymax, xmax = bbox_1000
+    y0 = int(ymin / 1000 * H); x0 = int(xmin / 1000 * W)
+    y1 = int(ymax / 1000 * H); x1 = int(xmax / 1000 * W)
+    col_arr = arr[y0:y1, x0:x1]
+    bands, bw = _indent_detect_line_bands(col_arr)
+    if not bands:
+        return []
+    leftedges = [_indent_line_left_edge(bw, a, b) for a, b in bands]
+    margin = _indent_column_margin(leftedges)
+    indented = [(a, b) for (a, b), le in zip(bands, leftedges)
+                if le >= 0 and le - margin > indent_px]
+    if not indented:
+        return []
+    crop = img.crop((x0, y0, x1, y1))
+    data = pytesseract.image_to_data(
+        crop, output_type=pytesseract.Output.DATAFRAME, config="--psm 6")
+    data = data[data.conf != -1].reset_index(drop=True)
+    nblob, opos = _indent_norm_to_orig(blob)
+    raw_splits = []
+    for a, b in indented:
+        near = data[(data["top"] >= a - line_gap_px) & (data["top"] <= b + line_gap_px)]
+        near = near.sort_values("left")
+        words = [str(w) for w in near["text"]]
+        if not words:
+            continue
+        off = _indent_find_offset(words, nblob, opos)
+        if off is not None:
+            raw_splits.append(off)
+    raw_splits = sorted(set(raw_splits))
+    # Drop splits that leave only a quote-remnant / empty leading fragment:
+    # a real paragraph split needs >=5 alnum chars of preceding text.
+    splits = []
+    for s in raw_splits:
+        if s < 5:
+            continue
+        if len(_indent_norm(blob[:s])) < 5:
+            continue
+        splits.append(s)
+    return splits
+
+
+def _element_first_line_indented(page_png, bbox_1000, indent_px=INDENT_THRESHOLD_PX):
+    """True if the first text line of this element's column crop is indented
+    (its left edge sits >~2em right of the column's dominant margin). Used by
+    the stitch column/page-wrap rule to decide merge-vs-break."""
+    import cv2  # type: ignore
+    import numpy as _np  # type: ignore
+    from PIL import Image as _PILImage  # type: ignore
+    if len(bbox_1000) != 4:
+        return False
+    try:
+        img = _PILImage.open(page_png).convert("L")
+        arr = _np.array(img)
+    except Exception:
+        return False
+    H, W = arr.shape
+    ymin, xmin, ymax, xmax = bbox_1000
+    y0 = int(ymin / 1000 * H); x0 = int(xmin / 1000 * W)
+    y1 = int(ymax / 1000 * H); x1 = int(xmax / 1000 * W)
+    col_arr = arr[y0:y1, x0:x1]
+    bands, bw = _indent_detect_line_bands(col_arr)
+    if not bands:
+        return False
+    leftedges = [_indent_line_left_edge(bw, a, b) for a, b in bands]
+    margin = _indent_column_margin(leftedges)
+    first_le = leftedges[0]
+    if first_le < 0:
+        return False
+    return (first_le - margin) > indent_px
+
+
+def recover_paragraphs_by_indent(page: dict, work_dir: Path) -> dict:
+    """Split any body element the VLM collapsed into a single blob into one
+    paragraph per magazine paragraph, using first-line indentation detected
+    from the page image.
+
+    Mutates page['elements'][i]['paragraphs'] and ['content_md'] in place when
+    indented paragraph starts are found inside a blob element; otherwise the
+    element is left untouched. Requires tesseract (pytesseract) + opencv +
+    the page PNG. No-ops cleanly (returns the page) if any dependency is
+    missing.
+    """
+    try:
+        import cv2  # noqa  # type: ignore
+        import pytesseract  # type: ignore
+    except Exception:
+        return page
+    all_body = [e for e in page["elements"] if e.get("role") == "body"]
+    body_els = [e for e in all_body
+                if len((e.get("paragraphs") or [])) <= 1
+                and len(e.get("content_md") or "") > 200]
+    page_png = work_dir / "pages" / page["source_file"]
+    if not page_png.exists():
+        return page
+    # Record each body element's first-line indent flag (used by the stitch
+    # column/page-wrap rule: an indented first line at the top of a new
+    # column/page is a new paragraph, not a continuation).
+    for el in all_body:
+        bbox = el.get("bbox_1000") or []
+        if len(bbox) != 4:
+            el["_first_line_indented"] = False
+            continue
+        el["_first_line_indented"] = _element_first_line_indented(page_png, bbox)
+    if not body_els:
+        return page
+    for el in body_els:
+        bbox = el.get("bbox_1000") or []
+        if len(bbox) != 4:
+            continue
+        blob = el.get("content_md") or ""
+        splits = _indent_find_split_points(page_png, bbox, blob)
+        if len(splits) < 1:
+            continue
+        # Pull each split back over a preceding OPENING quote that the VLM
+        # stranded at the end of the previous paragraph. The magazine opens a
+        # new paragraph with an indented line that begins with a quotation
+        # mark (e.g. "I have no doubt"); when the VLM placed that opening
+        # quote on the PREVIOUS line before a \n\n, the indent line starts a
+        # few chars into the speech ("have no doubt"), so the raw split lands
+        # after the opening quote. Scan back from the split for the nearest
+        # opening quote; if no terminal punctuation (. ! ?) lies between them,
+        # move the split back to before that opening quote so it travels with
+        # the new paragraph.
+        import re as _re2
+        adjusted = []
+        for s in splits:
+            j = s
+            back = blob[:j]
+            last_open = max(back.rfind("“"), back.rfind("‘"))
+            if last_open >= 0:
+                between = blob[last_open + 1:j]
+                # only pull back across whitespace/newlines + a short word (the
+                # opening-quote word the VLM stranded), never across a
+                # sentence-ending punctuation mark
+                if not _re2.search(r"[.!?]", between) and len(between.strip()) <= 8:
+                    j = last_open
+                    while j > 0 and blob[j - 1] in " \t\n":
+                        j -= 1
+                    if j < 5 or len(_indent_norm(blob[:j])) < 5:
+                        j = s  # would leave nothing before it; keep original
+            adjusted.append(j)
+        splits = sorted(set(adjusted))
+        # Cut the blob at each split offset into paragraphs, normalizing the
+        # whitespace/quote artifacts the VLM leaves at boundaries.
+        import re as _re
+        cuts = [0] + splits + [len(blob)]
+        new_paras = []
+        for a, b in zip(cuts, cuts[1:]):
+            chunk = blob[a:b].strip()
+            # Strip leading whitespace only; preserve an opening quotation mark
+            # at the start (it opens the new paragraph's speech, e.g. "I have
+            # no doubt"). Strip a TRAILING standalone quote/whitespace fragment
+            # the VLM strands at a paragraph end (e.g. the lone " before a wrap).
+            chunk = _re.sub(r"^\s+", "", chunk)
+            chunk = _re.sub(r"[\s‘’“”]+$", "", chunk)
+            if chunk:
+                new_paras.append(chunk)
+        if len(new_paras) >= 2:
+            el["paragraphs"] = new_paras
+            el["content_md"] = "\n\n".join(new_paras)
+    return page
+
+
 def page_column_margins(elements: list[dict]) -> list[int]:
     """Left margins of each text column on a page, sorted left-to-right.
 
@@ -1146,7 +1446,18 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
             # A small/negative vgap (consecutive lines/elements in the same
             # column) is NOT a wrap.
             large_vgap = (ymin - prev_ymax) > LINE_HEIGHT * 2
-            first_chunk_continues = (column_change or page_change or large_vgap)
+            # A column/page wrap is a continuation ONLY if this element's first
+            # line is NOT indented. An indented first line at the top of a new
+            # column/page is a new paragraph (the magazine starts a new
+            # paragraph there); a flush first line is the wrapped tail of the
+            # previous paragraph. `_first_line_indented` is set by the indent
+            # pass from the page image; default False (the safe, merge-friendly
+            # choice) when the flag is absent (e.g. synthetic fixture).
+            first_indented = el.get("_first_line_indented", False)
+            first_chunk_continues = (
+                (column_change or page_change or large_vgap)
+                and not first_indented
+            )
         else:
             first_chunk_continues = (
                 para_buf is not None
@@ -1284,6 +1595,18 @@ def main():
              "pages, and without loading all pages' surya in one process (which OOMs on a "
              "2 GB sandbox).",
     )
+    parser.add_argument(
+        "--indent", action="store_true", default=True,
+        help="Recover paragraph boundaries the VLM collapsed into a single blob by "
+             "detecting each magazine paragraph's first-line INDENT in the page image "
+             "(approach E, the general method). Uses tesseract + opencv only — no surya "
+             "model, no cloud OCR — so it works in any environment with tesseract and "
+             "applies to any issue of Analog. ON by default; pass --no-indent to disable.",
+    )
+    parser.add_argument(
+        "--no-indent", dest="indent", action="store_false",
+        help="Disable the first-line-indent paragraph-recovery pass.",
+    )
     args = parser.parse_args()
 
     surya_page_set = None
@@ -1310,10 +1633,39 @@ def main():
 
     pages = [normalize_page(rf) for rf in raw_files]
 
+    # First-line-indent paragraph recovery (approach E, the general method):
+    # split body elements the VLM collapsed into a single blob into one
+    # paragraph per magazine paragraph, using the first-line indent detected
+    # from the page image. ON by default; needs tesseract + opencv (no surya,
+    # no cloud OCR). No-ops cleanly where tesseract is unavailable.
+    if args.indent:
+        try:
+            import cv2  # noqa  # type: ignore
+            import pytesseract  # type: ignore
+        except Exception:
+            print("WARNING: --indent on but tesseract/opencv is not installed; "
+                  "skipping indent-based paragraph recovery.",
+                  file=sys.stderr)
+        else:
+            indent_count = 0
+            for p in pages:
+                before = sum(len(e.get("paragraphs") or [1])
+                             for e in p["elements"] if e.get("role") == "body")
+                recover_paragraphs_by_indent(p, work_dir)
+                after = sum(len(e.get("paragraphs") or [1])
+                            for e in p["elements"] if e.get("role") == "body")
+                if after > before:
+                    indent_count += 1
+            print(f"[indent] recovered paragraph boundaries via first-line indent "
+                  f"on {indent_count}/{len(pages)} pages (tesseract + opencv).",
+                  file=sys.stderr)
+
     # Optional surya pass: split body elements the VLM collapsed into one blob
     # into per-surya-block paragraphs. One predictor for all pages (downloads
     # the 253 MB layout model once). No-ops entirely without --surya, so the
-    # existing fixture/test behavior is unchanged.
+    # existing fixture/test behavior is unchanged. Surya runs AFTER the indent
+    # pass; the indent pass already split most blobs, so surya only fires on
+    # any element that is STILL a single blob (len(paragraphs) <= 1).
     if args.surya:
         predictor = _surya_get_layout_predictor()
         if predictor is None:
