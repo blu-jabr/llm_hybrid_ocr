@@ -436,6 +436,46 @@ def recover_paragraph_boundaries(page: dict, work_dir: Path, predictor=None) -> 
 
 
 
+def _surya_merge_existing(page: dict, norm_dir: Path) -> None:
+    """Restore previously-persisted surya paragraph recovery for this page from
+    the on-disk normalized file, matched by body element bbox_1000.
+
+    Used by the batch workflow: a run with --surya-pages 18,20 recovers those
+    pages and writes them to normalized/; the next run with --surya-pages 24,26
+    --surya-merge reads the previously-recovered 18,20 back from disk so the
+    final stitch sees recovery for ALL of them without re-running cloud OCR
+    and without holding all pages' surya in one process.
+    """
+    import json as _json
+    nf = norm_dir / f"page-{page['page_num']:04d}.json"
+    if not nf.exists():
+        return
+    try:
+        prev = _json.loads(nf.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    prev_body = [e for e in prev.get("elements", []) if e.get("role") == "body"]
+    # Index by bbox_1000 (exact match: the v4 normalize is deterministic, so
+    # the same raw page yields the same bbox every run).
+    by_bbox = {tuple(e.get("bbox_1000") or []): e for e in prev_body
+               if len(e.get("bbox_1000") or []) == 4}
+    for el in page["elements"]:
+        if el.get("role") != "body":
+            continue
+        key = tuple(el.get("bbox_1000") or [])
+        src = by_bbox.get(key)
+        if not src:
+            continue
+        # Only restore if the on-disk copy has real multi-paragraph recovery
+        # (more than the v4 single paragraph). This avoids clobbering a page
+        # that the current run is about to recover fresh.
+        src_paras = src.get("paragraphs") or []
+        el_paras = el.get("paragraphs") or []
+        if len(src_paras) > max(1, len(el_paras)):
+            el["paragraphs"] = list(src_paras)
+            el["content_md"] = src.get("content_md", el.get("content_md", ""))
+
+
 def page_column_margins(elements: list[dict]) -> list[int]:
     """Left margins of each text column on a page, sorted left-to-right.
 
@@ -490,6 +530,43 @@ def column_margin_for(margins: list[int], xmin: int) -> int | None:
         else:
             break
     return chosen
+
+
+def page_is_paragraph_level(elements: list[dict], margins: list[int]) -> bool:
+    """Detect whether a page's body elements are PARAGRAPH-level (the real Analog
+    VLM output: one element per paragraph, every element flush at its column
+    margin, NO indented paragraph starts) or LINE-level-with-indent (the
+    synthetic fixture: one element per line, new paragraphs INDENTED right of
+    the margin by ~50 units).
+
+    The discriminator is purely geometric: a page is paragraph-level when NONE
+    of its body elements are indented more than PARA_INDENT_THRESHOLD past
+    their column's margin. The real data never indents (every element sits at
+    its margin); the fixture always indents new paragraphs (xmin=150 vs
+    margin=100). This lets the element-boundary rule treat every same-column
+    adjacent pair on a real-data page as separate paragraphs (the VLM already
+    split them), while still applying the indent rule on fixture pages where
+    at-margin lines are continuation lines of one paragraph.
+
+    A page with no body elements, or with no per-column margins, is treated as
+    paragraph-level (the safer default: adjacent elements break, which never
+    wrongly merges separate paragraphs).
+    """
+    if not margins:
+        return True
+    for el in elements:
+        if el.get("role") != "body":
+            continue
+        bb = el.get("bbox_1000") or []
+        if len(bb) != 4:
+            continue
+        xmin = bb[1]
+        m = column_margin_for(margins, xmin)
+        if m is None:
+            continue
+        if (xmin - m) > PARA_INDENT_THRESHOLD:
+            return False  # an indented element => fixture (line-level + indent)
+    return True
 
 
 def split_paragraphs(text: str, role: str) -> list[str]:
@@ -945,6 +1022,17 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
     # boundary rule (see the module-level comment). None until the first body
     # element is seen.
     prev_body_geom = None  # (page_num, xmin, ymin, ymax, height) or None
+    # Per-page element-granularity regime (see page_is_paragraph_level). Group
+    # the elements by their _page_num, then decide each page's regime from its
+    # own elements + its column margins. Pages not seen default to True
+    # (paragraph-level), the safe default that never wrongly merges.
+    els_by_page: dict[int, list[dict]] = {}
+    for el in elements:
+        els_by_page.setdefault(el.get("_page_num", 0), list()).append(el)
+    paragraph_level_pages: dict[int, bool] = {}
+    for pno, els in els_by_page.items():
+        pm = margins.get(pno) or list()
+        paragraph_level_pages[pno] = page_is_paragraph_level(els, pm) if pm else True
 
     def flush_paragraph():
         nonlocal para_buf
@@ -1032,23 +1120,23 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
 
         # Decide whether THIS element's first chunk merges into the open
         # paragraph (continuation) or starts a new paragraph. The rule depends
-        # on the PREVIOUS body element's granularity:
+        # on the CURRENT page's element granularity (see page_is_paragraph_level):
         #
-        # - Multi-line previous element (paragraph-level VLM output, the real
-        #   Analog data): the VLM only splits a paragraph across elements at a
-        #   column/page boundary, so a same-column boundary is a real paragraph
-        #   break -> ALWAYS start new, UNLESS this element is the wrapped
-        #   continuation (large vertical gap, or a column change, or a page
-        #   change). No punctuation heuristic; pure geometry.
-        # - Line-level previous element (the synthetic fixture, one line per
-        #   element): the indentation rule applies across element boundaries:
-        #   an indented line starts a new paragraph, an at-margin line
-        #   continues (including the cross-column / cross-page wrap, which
-        #   lands at the new column's margin).
-        is_multi_line_prev = (
-            prev_body_geom is not None and prev_body_geom[4] > MULTI_LINE_HEIGHT
-        )
-        if is_multi_line_prev:
+        # - Paragraph-level page (the real Analog VLM output: one element per
+        #   paragraph, every element flush at its column margin, no indented
+        #   starts): the VLM only splits a paragraph across elements at a
+        #   column/page boundary, so a same-column element boundary is a real
+        #   paragraph break -> ALWAYS start new, UNLESS this element is the
+        #   wrapped continuation (large vertical gap, or a column change, or a
+        #   page change). No punctuation heuristic; pure geometry.
+        # - Line-level-with-indent page (the synthetic fixture: one element per
+        #   line, new paragraphs INDENTED right of the margin): the indentation
+        #   rule applies across element boundaries: an indented line starts a
+        #   new paragraph, an at-margin line continues (including the
+        #   cross-column / cross-page wrap, which lands at the new column's
+        #   margin).
+        is_para_level_page = paragraph_level_pages.get(pno, True)
+        if is_para_level_page and para_buf is not None and prev_body_geom is not None:
             prev_pno, prev_xmin, prev_ymin, prev_ymax, _ = prev_body_geom
             column_change = abs(xmin - prev_xmin) > COLUMN_GAP_THRESHOLD
             page_change = pno != prev_pno
@@ -1058,9 +1146,7 @@ def stitch_and_render_elements(elements: list[dict], assets: list[dict], img_pre
             # A small/negative vgap (consecutive lines/elements in the same
             # column) is NOT a wrap.
             large_vgap = (ymin - prev_ymax) > LINE_HEIGHT * 2
-            first_chunk_continues = (
-                para_buf is not None and (column_change or page_change or large_vgap)
-            )
+            first_chunk_continues = (column_change or page_change or large_vgap)
         else:
             first_chunk_continues = (
                 para_buf is not None
@@ -1182,7 +1268,36 @@ def main():
              "+ cloud anchor OCR on each body element (approach D). Requires surya-ocr "
              "and the `z-ai vision` CLI; gracefully no-ops where either is unavailable.",
     )
+    parser.add_argument(
+        "--surya-pages", default=None,
+        help="Restrict the --surya pass to specific page numbers (all other pages keep "
+             "their v4 paragraphs). Comma-separated ranges, e.g. '16-26' or '5,6,10,16-26'. "
+             "Use this when only part of the issue (e.g. one fiction story) needs recovery "
+             "and re-running cloud OCR on all 196 pages would be too slow.",
+    )
+    parser.add_argument(
+        "--surya-merge", action="store_true",
+        help="With --surya-pages, restore previously-persisted surya paragraph recovery "
+             "for pages OUTSIDE the current --surya-pages set from the on-disk normalized/ "
+             "files (matched by body element bbox). Lets you accumulate recovery across "
+             "multiple small batch runs without re-running cloud OCR on already-recovered "
+             "pages, and without loading all pages' surya in one process (which OOMs on a "
+             "2 GB sandbox).",
+    )
     args = parser.parse_args()
+
+    surya_page_set = None
+    if args.surya_pages:
+        surya_page_set = set()
+        for token in args.surya_pages.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            if "-" in token:
+                lo, hi = token.split("-", 1)
+                surya_page_set.update(range(int(lo), int(hi) + 1))
+            else:
+                surya_page_set.add(int(token))
 
     work_dir = Path(args.work_dir).resolve()
     raw_dir = work_dir / "raw_text"
@@ -1206,11 +1321,37 @@ def main():
                   "skipping paragraph recovery (v4 behavior in effect).",
                   file=sys.stderr)
         else:
-            print(f"[surya] recovering paragraph boundaries for {len(pages)} pages "
+            target_pages = pages
+            if surya_page_set is not None:
+                target_pages = [p for p in pages if p["page_num"] in surya_page_set]
+                skipped = len(pages) - len(target_pages)
+                print(f"[surya] restricted to {len(target_pages)} pages "
+                      f"({skipped} pages keep v4 paragraphs via --surya-pages).",
+                      file=sys.stderr)
+            print(f"[surya] recovering paragraph boundaries for {len(target_pages)} pages "
                   f"(model load + layout + cloud OCR; cached under {work_dir}/.surya_cache)...",
                   file=sys.stderr)
-            for p in pages:
+            for p in target_pages:
                 recover_paragraph_boundaries(p, work_dir, predictor=predictor)
+            # Accumulate: for pages OUTSIDE this run's target set, restore any
+            # previously-persisted surya recovery from disk so the final stitch
+            # sees recovery for all batches (not just this one).
+            if args.surya_merge:
+                merged = 0
+                for p in pages:
+                    if p in target_pages:
+                        continue
+                    before = sum(len(e.get("paragraphs") or [1])
+                                 for e in p["elements"] if e.get("role") == "body")
+                    _surya_merge_existing(p, norm_dir)
+                    after = sum(len(e.get("paragraphs") or [1])
+                                for e in p["elements"] if e.get("role") == "body")
+                    if after > before:
+                        merged += 1
+                if merged:
+                    print(f"[surya] restored previously-recovered paragraphs for "
+                          f"{merged} pages from on-disk normalized/ files.",
+                          file=sys.stderr)
 
     detected_slug, issue_title = detect_issue_slug(pages)
     slug = args.slug or detected_slug
