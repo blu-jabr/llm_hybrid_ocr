@@ -1,0 +1,83 @@
+# =====================================================================
+# Analog (Science Fiction/Science Fact) magazine template
+# ---------------------------------------------------------------------
+# General layout characteristics shared by ALL issues of the magazine.
+# Nothing in this file is specific to any one issue. Issue-specific text
+# fixes (story-paragraph corrections, de-hyphenations, etc.) live in
+# separate per-issue files under corrections/Analog.<YYYY>-<MM>.yaml and
+# are applied only when present.
+#
+# Loaded by assemble_issue.py --template templates/Analog.yaml (defaults
+# to this file when --template is omitted). All geometry values are in
+# the 1000x1000 normalized-bbox space unless noted.
+# =====================================================================
+
+# --- Issue identification ----------------------------------------------
+# Regex run against the Table-of-Contents page text to detect the issue
+# month/year. The named month group is looked up in month_map; the year
+# group becomes the slug suffix. Produces  slug = "Analog.<year>-<mm>"
+# and a human-readable issue title.
+issue_id:
+  title_prefix: "Analog Science Fiction/Science Fact"
+  slug_prefix: "Analog"
+  date_regex: '(?P<month>January|February|March|April|May|June|July|August|September|October|November|December|Mid-December)[,\s]+(?P<year>19\d{2}|20\d{2})'
+  # Fallback slug/title when the TOC date cannot be parsed.
+  default_slug: "Analog.Issue"
+  default_title: "Analog Science Fiction/Science Fact"
+
+# Month name -> two-digit (or 13 for Mid-December) slug suffix.
+month_map:
+  january: "01"
+  february: "02"
+  march: "03"
+  april: "04"
+  may: "05"
+  june: "06"
+  july: "07"
+  august: "08"
+  september: "09"
+  october: "10"
+  november: "11"
+  december: "12"
+  mid-december: "13"
+  mid december: "13"
+
+# --- Layout geometry (1000x1000 normalized-bbox space) -----------------
+# Indent (right of the column's modal margin) at which a body line
+# starts a new paragraph. ~2 ems at the magazine's text size.
+para_indent_threshold: 30
+
+# Min horizontal gap between body xmins that signals a distinct text
+# column on a multi-column page. The magazine's text gutter is ~400
+# units; this threshold sits well below it and well above line jitter.
+column_gap_threshold: 200
+
+# One text line, in normalized-bbox units. Used for the wrap-vs-break
+# vertical-gap test (a wrapped continuation's ymin jumps UP by > 2 lines).
+line_height: 26
+
+# Element height cutoff separating line-level elements (the synthetic
+# fixture: one element per line) from paragraph-level elements (real
+# Analog VLM output: one element per paragraph). The paragraph boundary
+# rule differs between the two regimes (see stitch_and_render_elements).
+multi_line_height: 40
+
+# --- First-line-indent pixel threshold (page-image pixels) -----------
+# Used by the image-based indent recovery pass. A line whose left edge
+# sits more than this many pixels right of its column's dominant margin
+# counts as an indented first line.
+indent_threshold_px: 25
+
+# --- Section directory map --------------------------------------------
+# TOC section label -> subdirectory name under the issue tree.
+section_dir_map:
+  serial: serial
+  novelettes: novelettes
+  novelette: novelettes
+  science fact: science_Fact
+  short stories: short_Stories
+  short story: short_Stories
+  state of the art: state_of_the_Art
+  reader's departments: readers_Departments
+  readers' departments: readers_Departments
+  readers departments: readers_Departments

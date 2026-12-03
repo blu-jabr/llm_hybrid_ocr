@@ -28,6 +28,106 @@ try:
 except ImportError:
     Image = None
 
+try:
+    import yaml  # for template + corrections loading (PyYAML)
+except ImportError:
+    yaml = None
+
+
+# ===================================================================
+# Magazine template + per-issue corrections (modular, data-driven).
+#
+# The assembler is general; all magazine-specific characteristics live
+# in a template file (templates/<Magazine>.yaml) and any per-issue text
+# fixes live in a corrections file (corrections/<Magazine>.<YYYY>-<MM>.yaml).
+# The hard-coded constants below are DEFAULTS that the loaded template
+# overrides at run time (so existing test imports keep working and so the
+# assembler still runs without a template when only defaults are needed).
+# ===================================================================
+
+# Where template / corrections files live, relative to this script.
+_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+_CORRECTIONS_DIR = Path(__file__).resolve().parent / "corrections"
+_DEFAULT_TEMPLATE = "Analog.yaml"
+
+
+def load_template(path: Path | None) -> dict:
+    """Load a magazine template YAML. If `path` is None, load the default
+    template at templates/Analog.yaml; if THAT is absent, return {} (the
+    module-level defaults below are used). Never raises for a missing
+    default template — the assembler must run on a bare checkout."""
+    if yaml is None:
+        return {}
+    if path is None:
+        path = _TEMPLATES_DIR / _DEFAULT_TEMPLATE
+        if not path.exists():
+            return {}
+    if not path.exists():
+        raise SystemExit(f"template not found: {path}")
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def load_corrections(slug: str | None) -> list:
+    """Load the per-issue corrections list for `slug` (e.g. 'Analog.1985-01')
+    from corrections/<slug>.yaml. Returns [] if the file is absent (the
+    common case — most issues need no text fixes). Never raises."""
+    if yaml is None or not slug:
+        return []
+    path = _CORRECTIONS_DIR / f"{slug}.yaml"
+    if not path.exists():
+        return []
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return data.get("corrections", []) or []
+
+
+def apply_corrections(md_text: str, corrections: list, *, strict: bool = False) -> str:
+    """Apply a list of {label, find, replace} corrections to the assembled
+    single Markdown.
+
+    Each `find` is matched as a literal substring. By default (strict=False)
+    a correction whose find-string is absent is skipped silently — this
+    makes a corrections file safe to load for any issue (and the synthetic
+    fixture, which has none of the real-issue passages). With strict=True
+    a missing or ambiguous find-string raises ValueError, so the dedicated
+    regression test catches upstream text drift loudly.
+    """
+    text = md_text
+    applied = 0
+    skipped = 0
+    for c in corrections:
+        label = c.get("label", "?")
+        find = c.get("find", "")
+        replace = c.get("replace", "")
+        if not find:
+            continue
+        count = text.count(find)
+        if count == 0:
+            if strict:
+                raise ValueError(
+                    f"correction {label!r}: find-string not present "
+                    f"(upstream text drifted; re-extract the current passage)."
+                )
+            skipped += 1
+            continue
+        if count > 1:
+            if strict:
+                raise ValueError(
+                    f"correction {label!r}: find-string present {count} "
+                    f"times (ambiguous; tighten the find-string)."
+                )
+            print(f"WARNING: correction {label!r} skipped "
+                  f"(find-string matched {count} times; ambiguous).",
+                  file=sys.stderr)
+            skipped += 1
+            continue
+        text = text.replace(find, replace, 1)
+        applied += 1
+    if applied:
+        print(f"[corrections] applied {applied} text corrections"
+              f" ({skipped} skipped).", file=sys.stderr)
+    return text
+
+
 MONTH_MAP = {
     "january": "01", "february": "02", "march": "03", "april": "04",
     "may": "05", "june": "06", "july": "07", "august": "08",
@@ -975,20 +1075,32 @@ def normalize_page(raw_path: Path) -> dict:
 
 
 def detect_issue_slug(pages: list[dict]) -> tuple[str, str]:
+    # Issue-identification is magazine-specific. The template's `issue_id`
+    # block supplies the date regex (with named groups `month` and `year`),
+    # the slug/title prefixes, and the fallback slug/title. When no
+    # template is loaded (bare checkout / synthetic fixture), fall back to
+    # the built-in Analog defaults so existing behavior is unchanged.
+    issue_id = globals().get("_TEMPLATE_ISSUE_ID") or {}
+    date_regex = issue_id.get("date_regex") or (
+        r"(?P<month>January|February|March|April|May|June|July|August|September|"
+        r"October|November|December|Mid-December)[,\s]+(?P<year>19\d{2}|20\d{2})"
+    )
+    slug_prefix = issue_id.get("slug_prefix", "Analog")
+    title_prefix = issue_id.get("title_prefix", "Analog Science Fiction/Science Fact")
+    default_slug = issue_id.get("default_slug", "Analog.Issue")
+    default_title = issue_id.get("default_title", "Analog Science Fiction/Science Fact")
     for p in pages:
         if p["page_type"] == "table_of_contents":
             full = "\n".join(el["content_md"] for el in p["elements"])
-            m = re.search(
-                r"(January|February|March|April|May|June|July|August|September|October|November|December|Mid-December)[,\s]+(19\d{2}|20\d{2})",
-                full,
-                re.IGNORECASE,
-            )
+            m = re.search(date_regex, full, re.IGNORECASE)
             if m:
-                month_name = m.group(1)
-                year = m.group(2)
-                mm = MONTH_MAP[month_name.lower()]
-                return f"Analog.{year}-{mm}", f"Analog Science Fiction/Science Fact — {month_name.title()} {year}"
-    return "Analog.Issue", "Analog Science Fiction/Science Fact"
+                gd = m.groupdict()
+                month_name = gd.get("month")
+                year = gd.get("year")
+                if month_name and year and month_name.lower() in MONTH_MAP:
+                    mm = MONTH_MAP[month_name.lower()]
+                    return f"{slug_prefix}.{year}-{mm}", f"{title_prefix} — {month_name.title()} {year}"
+    return default_slug, default_title
 
 
 def parse_toc(toc_page: dict) -> tuple[list[dict], list[str], list[str]]:
@@ -1607,6 +1719,30 @@ def main():
         "--no-indent", dest="indent", action="store_false",
         help="Disable the first-line-indent paragraph-recovery pass.",
     )
+    parser.add_argument(
+        "--template", default="__default__",
+        help="Path to a magazine template YAML (default: templates/Analog.yaml "
+             "next to this script). Carries layout geometry constants, the "
+             "issue-date regex, and the section/section-dir maps — everything "
+             "that is general to all issues of a magazine. Pass --no-template "
+             "to use the built-in defaults instead.",
+    )
+    parser.add_argument(
+        "--no-template", dest="template", action="store_const", const=None,
+        help="Do not load any template file; use the built-in defaults.",
+    )
+    parser.add_argument(
+        "--corrections", default=None,
+        help="Path to a per-issue corrections YAML (default: auto-detected as "
+             "corrections/<slug>.yaml next to this script). Each entry is "
+             "{label, find, replace} applied to the final single Markdown; "
+             "absent find-strings are skipped silently so the file is safe to "
+             "load for any issue. Pass --no-corrections to disable.",
+    )
+    parser.add_argument(
+        "--no-corrections", dest="corrections", action="store_const", const=False,
+        help="Do not load or apply any per-issue corrections.",
+    )
     args = parser.parse_args()
 
     surya_page_set = None
@@ -1621,6 +1757,48 @@ def main():
                 surya_page_set.update(range(int(lo), int(hi) + 1))
             else:
                 surya_page_set.add(int(token))
+
+    # --- Load the magazine template (layout geometry + maps) -----------
+    # The template overrides the module-level DEFAULT constants so the
+    # whole pipeline (indent recovery, stitch, paragraph boundary) uses
+    # the magazine's real geometry. A missing default template is fine:
+    # load_template returns {} and the built-in defaults stay in effect.
+    #   args.template == "__default__"  -> load templates/Analog.yaml (default)
+    #   args.template == None           -> --no-template: use built-in defaults
+    #   args.template == <path>         -> explicit template path
+    if args.template is None:
+        template = {}
+        template_src = None
+    elif args.template == "__default__":
+        template = load_template(None)
+        template_src = _TEMPLATES_DIR / _DEFAULT_TEMPLATE
+    else:
+        template = load_template(Path(args.template))
+        template_src = Path(args.template)
+    if template:
+        global MONTH_MAP, SECTION_DIR_MAP
+        global PARA_INDENT_THRESHOLD, COLUMN_GAP_THRESHOLD
+        global LINE_HEIGHT, MULTI_LINE_HEIGHT, INDENT_THRESHOLD_PX
+        if template.get("month_map"):
+            MONTH_MAP = {k.lower(): v for k, v in template["month_map"].items()}
+        if template.get("section_dir_map"):
+            SECTION_DIR_MAP = {k.lower(): v for k, v in template["section_dir_map"].items()}
+        if "para_indent_threshold" in template:
+            PARA_INDENT_THRESHOLD = template["para_indent_threshold"]
+        if "column_gap_threshold" in template:
+            COLUMN_GAP_THRESHOLD = template["column_gap_threshold"]
+        if "line_height" in template:
+            LINE_HEIGHT = template["line_height"]
+        if "multi_line_height" in template:
+            MULTI_LINE_HEIGHT = template["multi_line_height"]
+        if "indent_threshold_px" in template:
+            INDENT_THRESHOLD_PX = template["indent_threshold_px"]
+        # Stash the issue-id block for detect_issue_slug to read.
+        globals()["_TEMPLATE_ISSUE_ID"] = template.get("issue_id") or {}
+        print(f"[template] loaded {template_src}", file=sys.stderr)
+    else:
+        globals()["_TEMPLATE_ISSUE_ID"] = {}
+        print("[template] none loaded; using built-in defaults.", file=sys.stderr)
 
     work_dir = Path(args.work_dir).resolve()
     raw_dir = work_dir / "raw_text"
@@ -1910,18 +2088,23 @@ def main():
         single_lines += [it["single_heading"] + "\n", it["body_single"] + "\n", "[↑ Back to Table of Contents](#table-of-contents)\n\n---\n"]
 
     single_md_text = "\n".join(single_lines)
-    # Apply post-generation "Plague Star" paragraph-structure corrections
-    # (pages 18/25/26/28 of the Jan-1985 issue). The geometry-based column-wrap
-    # recovery leaves a handful of passages with wrong paragraph boundaries;
-    # these specific, source-verified fixes repair them. See
-    # scripts/plaguestar_corrections.py for the find/replace table. Asserts
-    # each find-string is present exactly once, so upstream drift breaks loudly.
-    import sys as _sys
-    _scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
-    if _scripts_dir not in _sys.path:
-        _sys.path.insert(0, _scripts_dir)
-    from plaguestar_corrections import apply_plaguestar_corrections
-    single_md_text = apply_plaguestar_corrections(single_md_text)
+    # Apply per-issue text corrections (paragraph-structure fixes, de-
+    # hyphenations, illustration-marker removal, etc.) from a data file,
+    # NOT from hard-coded story text. The corrections file is auto-detected
+    # as corrections/<slug>.yaml next to this script (e.g.
+    # corrections/Analog.1985-01.yaml); --corrections overrides the path,
+    # --no-corrections disables the pass entirely. Most issues have no
+    # corrections file and this is a no-op. Each find-string is matched as a
+    # literal substring and must occur exactly once; absent find-strings are
+    # skipped silently so a file is safe to load for any issue. This is what
+    # keeps the assembler general: it depends on no specific story text.
+    if args.corrections is False:
+        corrections_list = []
+    elif args.corrections:
+        corrections_list = (yaml.safe_load(Path(args.corrections).read_text(encoding="utf-8")) or {}).get("corrections", []) or []
+    else:
+        corrections_list = load_corrections(slug)
+    single_md_text = apply_corrections(single_md_text, corrections_list)
     single_md_path = work_dir / f"{slug}.md"
     single_md_path.write_text(single_md_text, encoding="utf-8")
     print(f"Normalized {len(pages)} pages -> {norm_dir}/\nBuilt directory tree -> {issue_dir}/\nBuilt single Markdown -> {single_md_path}")
